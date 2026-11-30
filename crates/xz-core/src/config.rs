@@ -94,6 +94,12 @@ pub struct XiaozhiConfig {
     pub transport: String,
     #[serde(default = "AudioParams::default_esp32")]
     pub audio_params: AudioParams,
+    /// 下行二进制帧协议版本（1=裸 opus / 2=16B 头 / 3=4B 头），通过 OTA 下发。
+    ///
+    /// 小鸿固件读取 `websocket.version` 后按该值收发；缺省时下发 1（设备默认值），
+    /// 与上游 Python 不带该字段时的设备行为一致。
+    #[serde(default = "default_websocket_protocol_version")]
+    pub websocket_protocol_version: u8,
 }
 
 fn default_type() -> String {
@@ -104,6 +110,9 @@ fn default_version() -> u8 {
 }
 fn default_transport() -> String {
     "websocket".into()
+}
+fn default_websocket_protocol_version() -> u8 {
+    1
 }
 
 impl AudioParams {
@@ -124,6 +133,7 @@ impl Default for XiaozhiConfig {
             version: default_version(),
             transport: default_transport(),
             audio_params: AudioParams::default_esp32(),
+            websocket_protocol_version: default_websocket_protocol_version(),
         }
     }
 }

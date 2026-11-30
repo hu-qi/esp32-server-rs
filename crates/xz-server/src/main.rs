@@ -2,13 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::routing::{any, get};
-use axum::Router;
-use tower_http::trace::TraceLayer;
 use tracing::info;
 use xz_core::config::Config;
 
-use xz_server::{ota, ws, AppState};
+use xz_server::{http_app, ws_app, AppState};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,17 +27,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config: Arc::new(config),
     };
 
+    // 路由在 lib 中集中定义（测试复用同一套路由），这里只负责监听。
     // WS 与 http 分端口，与上游一致（ws_server 用 server.port，SimpleHttpServer 用 http_port）
-    let ws_state = state.clone();
-    let ws_app = Router::new()
-        .route("/xiaozhi/v1/", any(ws::handle_ws))
-        .layer(TraceLayer::new_for_http())
-        .with_state(ws_state);
-
-    let http_app = Router::new()
-        .route("/xiaozhi/ota/", get(ota::handle_ota).post(ota::handle_ota))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state.clone());
+    let ws_app = ws_app(state.clone());
+    let http_app = http_app(state);
 
     // 两个服务并行运行；任一退出即整体退出（与上游 asyncio.gather 语义一致）
     tokio::try_join!(

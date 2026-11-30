@@ -1,13 +1,18 @@
 //! 二进制音频帧。
 //!
-//! 上游 `core/connection.py::_route_message` 对 `bytes` 消息直接按 opus 解码，
-//! 未显式读取帧头版本；MQTT 网关路径则按 16 字节头解析（`_process_mqtt_audio_message`）。
-//! 设备端（小鸿 `protocol.h`）定义了三种帧头：
-//! - v1 (protocol_binary1)：`u16 version | u16 type | u32 reserved | payload`（8 字节头）
-//! - v2 (protocol_binary2)：`u16 version | u16 type | u32 reserved | u32 timestamp | u32 payload_size | payload`（16 字节头）
-//! - v3 (protocol_binary3)：`u8 type | u8 reserved | u16 payload_size | payload`（4 字节头）
+//! 版本语义以设备端固件为权威（小鸿 `protocols/protocol.h` 与
+//! `mongoose_protocol.c:585-632`、`ws_tls_protocol.c:183-236`）：
+//! - v1：**裸 opus**，无帧头；设备缺省版本即 v1
+//! - v2：`u16 version | u16 type | u32 reserved | u32 timestamp | u32 payload_size | payload`（16 字节头，大端）
+//! - v3：`u8 type | u8 reserved | u16 payload_size | payload`（4 字节头，大端）
 //!
-//! 本模块只负责解析与构造，**不判断语义**（判断由 server 层按连接协商的版本做）。
+//! **版本不由数据包探测**：服务端在 OTA 响应的 `websocket.version` 里下发版本，
+//! 设备写入 settings 后按该值收发（`ota.c:679-681`、`agent_task.c:578-581`）。
+//! 因此本模块的 `parse` 必须显式传入协商版本，不提供 `detect_version`。
+//!
+//! v2/v3 设备端在头部与 payload 对不上时会回退按裸 opus 处理
+//! （`ws_tls_protocol.c:200-228`）；本模块对同样的情况返回 `PayloadMismatch`，
+//! 由调用方决定是否回退。
 
 use thiserror::Error;
 
@@ -23,11 +28,22 @@ pub enum ProtocolVersion {
 }
 
 impl ProtocolVersion {
+    /// 头部字节数；v1 无头。
     pub fn header_len(self) -> usize {
         match self {
-            ProtocolVersion::V1 => 8,
+            ProtocolVersion::V1 => 0,
             ProtocolVersion::V2 => 16,
             ProtocolVersion::V3 => 4,
+        }
+    }
+
+    /// 从 OTA 下发的 `websocket.version` 整数映射；设备缺省值为 1。
+    pub fn from_wire(v: u8) -> Result<Self, FrameError> {
+        match v {
+            1 => Ok(ProtocolVersion::V1),
+            2 => Ok(ProtocolVersion::V2),
+            3 => Ok(ProtocolVersion::V3),
+            other => Err(FrameError::UnsupportedVersion(other)),
         }
     }
 }
@@ -52,20 +68,16 @@ pub struct AudioFrame<'a> {
 }
 
 impl<'a> AudioFrame<'a> {
-    /// 解析 v1 帧：8 字节头。
+    /// 解析 v1 帧：无帧头，整个缓冲区都是 opus 负载。
     pub fn parse_v1(buf: &'a [u8]) -> Result<Self, FrameError> {
-        if buf.len() < 8 {
-            return Err(FrameError::TooShort {
-                len: buf.len(),
-                needed: 8,
-            });
+        if buf.is_empty() {
+            return Err(FrameError::TooShort { len: 0, needed: 1 });
         }
-        let kind = u16::from_be_bytes([buf[2], buf[3]]);
         Ok(Self {
             version: ProtocolVersion::V1,
-            kind,
+            kind: TYPE_AUDIO,
             timestamp_ms: None,
-            payload: &buf[8..],
+            payload: buf,
         })
     }
 
@@ -92,7 +104,7 @@ impl<'a> AudioFrame<'a> {
         })
     }
 
-    /// 解析 v3 帧：4 字节头。
+    /// 解析 v3 帧：4 字节头 `u8 type | u8 reserved | u16 payload_size`。
     pub fn parse_v3(buf: &'a [u8]) -> Result<Self, FrameError> {
         if buf.len() < 4 {
             return Err(FrameError::TooShort {
@@ -101,13 +113,10 @@ impl<'a> AudioFrame<'a> {
             });
         }
         let kind = buf[0] as u16;
-        let declared = u16::from_be_bytes([buf[2], buf[3]]);
+        let declared = u16::from_be_bytes([buf[2], buf[3]]) as u32;
         let actual = buf.len() - 4;
         if declared as usize != actual {
-            return Err(FrameError::PayloadMismatch {
-                declared: declared as u32,
-                actual,
-            });
+            return Err(FrameError::PayloadMismatch { declared, actual });
         }
         Ok(Self {
             version: ProtocolVersion::V3,
@@ -126,7 +135,7 @@ impl<'a> AudioFrame<'a> {
         }
     }
 
-    /// 构造 v2 帧（服务端下行音频最常用）。
+    /// 构造 v2 帧（服务端下行音频，含时间戳）。
     pub fn encode_v2(kind: u16, timestamp_ms: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + payload.len());
         out.extend_from_slice(&2u16.to_be_bytes());
@@ -137,18 +146,19 @@ impl<'a> AudioFrame<'a> {
         out.extend_from_slice(payload);
         out
     }
-}
 
-/// 探测帧版本：取首字节高 8 位作为版本号，与设备端 `version` 字段一致。
-pub fn detect_version(buf: &[u8]) -> Result<ProtocolVersion, FrameError> {
-    let first = *buf
-        .first()
-        .ok_or(FrameError::TooShort { len: 0, needed: 1 })?;
-    match first {
-        0 => Ok(ProtocolVersion::V2), // v2 首字节高 8 位为 0（version=2 时为 0x00 0x02，首字节 0）
-        1 => Ok(ProtocolVersion::V3),
-        2 => Ok(ProtocolVersion::V2),
-        other => Err(FrameError::UnsupportedVersion(other)),
+    /// 构造 v3 帧（4 字节头）。payload 上限 65535 字节。
+    pub fn encode_v3(kind: u16, payload: &[u8]) -> Vec<u8> {
+        assert!(
+            payload.len() <= u16::MAX as usize,
+            "v3 payload 超过 u16 上限"
+        );
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.push(kind as u8);
+        out.push(0);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
     }
 }
 
@@ -157,13 +167,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v2_roundtrip_preserves_payload_and_timestamp() {
-        let payload = b"opus-frame-data";
-        let frame = AudioFrame::encode_v2(TYPE_AUDIO, 12345, payload);
-        let parsed = AudioFrame::parse_v2(&frame).expect("v2 帧应可解析");
-        assert_eq!(parsed.timestamp_ms, Some(12345));
-        assert_eq!(parsed.kind, TYPE_AUDIO);
+    fn v1_is_bare_opus_without_header() {
+        // 设备端 `mongoose_protocol.c:625-628`：version 1 直接发 packet->payload。
+        let opus = [0xFCu8, 0xFF, 0xFE, 0x12, 0x34];
+        let f = AudioFrame::parse_v1(&opus).expect("v1 应接受任意非空缓冲区");
+        assert_eq!(f.version, ProtocolVersion::V1);
+        assert_eq!(f.kind, TYPE_AUDIO);
+        assert_eq!(f.payload, opus, "v1 不得剥离帧头");
+        assert_eq!(ProtocolVersion::V1.header_len(), 0);
+    }
+
+    #[test]
+    fn v1_rejects_empty_buffer() {
+        assert_eq!(
+            AudioFrame::parse_v1(&[]).unwrap_err(),
+            FrameError::TooShort { len: 0, needed: 1 }
+        );
+    }
+
+    /// 契约 E2：v2 = 16 字节头（设备端 `protocol_binary2_t`），timestamp 位于字节 8..12，payload_size 位于 12..16。
+    #[test]
+    fn v2_header_places_timestamp_at_bytes_8_to_12() {
+        let payload = b"\x01\x02\x03";
+        let frame = AudioFrame::encode_v2(TYPE_AUDIO, 0x0102_0304, payload);
+        assert_eq!(frame.len(), 16 + 3);
+        assert_eq!(&frame[0..2], &2u16.to_be_bytes(), "首字段 version=2");
+        assert_eq!(&frame[2..4], &TYPE_AUDIO.to_be_bytes(), "type 在字节 2..4");
+        assert_eq!(
+            &frame[8..12],
+            &0x0102_0304u32.to_be_bytes(),
+            "timestamp 在字节 8..12（大端）"
+        );
+        assert_eq!(
+            &frame[12..16],
+            &(payload.len() as u32).to_be_bytes(),
+            "payload_size 在字节 12..16（大端）"
+        );
+        let parsed = AudioFrame::parse_v2(&frame).unwrap();
+        assert_eq!(parsed.timestamp_ms, Some(0x0102_0304));
         assert_eq!(parsed.payload, payload);
+        assert_eq!(ProtocolVersion::V2.header_len(), 16);
     }
 
     #[test]
@@ -179,12 +222,46 @@ mod tests {
         );
     }
 
+    /// 契约 E3：v3 = 4 字节头（设备端 `protocol_binary3_t`）`u8 type | u8 reserved | u16 payload_size`，无 timestamp。
     #[test]
-    fn v1_accepts_header_only_frame() {
-        let buf = [0u8, 1, 0, 0, 0, 0, 0, 0];
-        let f = AudioFrame::parse_v1(&buf).unwrap();
-        assert_eq!(f.kind, TYPE_AUDIO);
-        assert!(f.payload.is_empty());
+    fn v3_header_is_4_bytes_without_timestamp() {
+        let payload = b"abc";
+        let frame = AudioFrame::encode_v3(TYPE_AUDIO, payload);
+        assert_eq!(frame[0], TYPE_AUDIO as u8);
+        assert_eq!(frame[1], 0);
+        assert_eq!(&frame[2..4], &3u16.to_be_bytes());
+        let parsed = AudioFrame::parse_v3(&frame).expect("v3 帧应可解析");
+        assert_eq!(parsed.kind, TYPE_AUDIO);
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(ProtocolVersion::V3.header_len(), 4);
+    }
+
+    #[test]
+    fn v3_rejects_declared_size_mismatch() {
+        let mut frame = AudioFrame::encode_v3(TYPE_AUDIO, b"abcd");
+        frame[3] = 2;
+        assert_eq!(
+            AudioFrame::parse_v3(&frame).unwrap_err(),
+            FrameError::PayloadMismatch {
+                declared: 2,
+                actual: 4
+            }
+        );
+    }
+
+    #[test]
+    fn parse_dispatches_by_negotiated_version() {
+        let opus = [0x01u8, 0x02, 0x03];
+        let v1 = AudioFrame::parse(ProtocolVersion::V1, &opus).unwrap();
+        assert_eq!(v1.payload, opus);
+
+        let v2_buf = AudioFrame::encode_v2(TYPE_AUDIO, 7, &opus);
+        let v2 = AudioFrame::parse(ProtocolVersion::V2, &v2_buf).unwrap();
+        assert_eq!(v2.timestamp_ms, Some(7));
+
+        let v3_buf = AudioFrame::encode_v3(TYPE_AUDIO, &opus);
+        let v3 = AudioFrame::parse(ProtocolVersion::V3, &v3_buf).unwrap();
+        assert_eq!(v3.payload, opus);
     }
 
     #[test]
@@ -199,6 +276,21 @@ mod tests {
         assert_eq!(
             AudioFrame::parse_v3(&[0; 3]).unwrap_err(),
             FrameError::TooShort { len: 3, needed: 4 }
+        );
+    }
+
+    #[test]
+    fn from_wire_rejects_unknown_versions() {
+        assert_eq!(ProtocolVersion::from_wire(1), Ok(ProtocolVersion::V1));
+        assert_eq!(ProtocolVersion::from_wire(2), Ok(ProtocolVersion::V2));
+        assert_eq!(ProtocolVersion::from_wire(3), Ok(ProtocolVersion::V3));
+        assert_eq!(
+            ProtocolVersion::from_wire(0),
+            Err(FrameError::UnsupportedVersion(0))
+        );
+        assert_eq!(
+            ProtocolVersion::from_wire(4),
+            Err(FrameError::UnsupportedVersion(4))
         );
     }
 }

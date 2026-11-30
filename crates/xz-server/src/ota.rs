@@ -51,6 +51,7 @@ pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Js
         }),
         websocket: Some(Websocket {
             url: websocket_url(&headers, cfg.server.websocket.as_deref(), cfg.server.port),
+            version: Some(cfg.xiaozhi.websocket_protocol_version),
             ..Default::default()
         }),
         ..Default::default()
@@ -99,5 +100,103 @@ mod tests {
             "缺 client-id 时回退 device-id"
         );
         assert_eq!(r.user_agent.as_deref(), Some("xiaohong-ota/1.0"));
+    }
+
+    /// 契约 A2：完整 OTA 请求头（小鸿固件实际发送组合）逐字段落位。
+    #[test]
+    fn parses_full_xiaohong_ota_header_set() {
+        let h = hm(&[
+            ("device-id", "F0:1A:2B:3C:4D:5E"),
+            ("client-id", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"),
+            ("activation-version", "1"),
+            ("user-agent", "xiaohong-ota/1.0"),
+            ("accept-language", "zh-CN"),
+            ("serial-number", "F01A2B3C4D5E"),
+            ("x-tenant-id", "2112375293665107969"),
+            ("firmware-version", "3.0.1"),
+        ]);
+        let r = request_headers(&h);
+        assert_eq!(r.device_id, "F0:1A:2B:3C:4D:5E");
+        assert_eq!(r.activation_version.as_deref(), Some("1"));
+        assert_eq!(r.serial_number.as_deref(), Some("F01A2B3C4D5E"));
+        assert_eq!(r.tenant_id.as_deref(), Some("2112375293665107969"));
+        assert_eq!(r.firmware_version.as_deref(), Some("3.0.1"));
+    }
+
+    /// 契约 A3：小鸿 Client-Id 是 UUID 形式，服务端必须原样接受，不得按 MAC 校验拒绝。
+    #[test]
+    fn uuid_client_id_is_accepted_verbatim() {
+        let uuid = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+        let h = hm(&[("device-id", "aa:bb:cc:dd:ee:ff"), ("client-id", uuid)]);
+        let r = request_headers(&h);
+        assert_eq!(r.client_id, uuid);
+        assert_ne!(
+            r.client_id, r.device_id,
+            "显式 client-id 不得被 device-id 覆盖"
+        );
+    }
+
+    fn cfg_without_mqtt() -> AppState {
+        let config: xz_core::config::Config = serde_yaml::from_str(
+            r#"
+server:
+  ip: 127.0.0.1
+  port: 8000
+  http_port: 8003
+  websocket: wss://api.example.com/xiaozhi/v1/
+xiaozhi:
+  type: hello
+  version: 1
+  transport: websocket
+"#,
+        )
+        .unwrap();
+        AppState {
+            config: std::sync::Arc::new(config),
+        }
+    }
+
+    /// 契约 A7：OTA handler 在未配置 MQTT 网关时，响应 JSON 不含 `mqtt` 键。
+    #[tokio::test]
+    async fn handle_ota_omits_mqtt_key_without_gateway() {
+        let state = cfg_without_mqtt();
+        assert!(state.config.server.mqtt_gateway.is_none());
+        let h = hm(&[
+            ("host", "10.0.0.5:8000"),
+            ("device-id", "aa:bb:cc:dd:ee:ff"),
+        ]);
+        let Json(resp) = handle_ota(State(state), h).await;
+        let v = serde_json::to_value(&resp).unwrap();
+        assert!(v.get("mqtt").is_none(), "不得出现 mqtt 键: {v}");
+        assert!(v.get("websocket").is_some());
+        assert_eq!(
+            v["websocket"]["url"], "wss://api.example.com/xiaozhi/v1/",
+            "配置了 websocket.address 时直接下发"
+        );
+        assert!(v.get("server_time").is_some());
+    }
+
+    /// 契约 A8（handler 层）：OTA 响应必须下发配置的 `websocket.version`，
+    /// 小鸿固件据此选择二进制帧版本；缺省配置时为 1（裸 opus）。
+    #[tokio::test]
+    async fn handle_ota_emits_configured_websocket_version() {
+        let state = cfg_without_mqtt();
+        let v = serde_json::to_value(
+            &handle_ota(
+                State(state.clone()),
+                hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+            )
+            .await
+            .0,
+        )
+        .unwrap();
+        assert_eq!(
+            v["websocket"]["version"], state.config.xiaozhi.websocket_protocol_version,
+            "handler 必须下发配置帧版本: {v}"
+        );
+        assert_eq!(
+            v["websocket"]["version"], 1,
+            "缺省配置必须是 v1 裸 opus: {v}"
+        );
     }
 }
