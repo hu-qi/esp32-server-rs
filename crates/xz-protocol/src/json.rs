@@ -237,4 +237,77 @@ mod tests {
             })
         );
     }
+
+    /// 契约 C1：上行 `iot` / `mcp` / `ping` 三种类型必须可解析，未知字段不报错。
+    #[test]
+    fn parses_iot_mcp_and_ping_uplink_frames() {
+        let iot: ClientMessage = serde_json::from_str(
+            r#"{"type":"iot","descriptors":{"speaker":{"name":"扬声器"}},"states":{"speaker":{"volume":50}}}"#,
+        )
+        .unwrap();
+        let ClientMessage::Iot(iot) = iot else {
+            panic!("应为 Iot: {iot:?}");
+        };
+        assert!(iot.descriptors.is_some());
+        assert!(iot.states.is_some());
+
+        let mcp: ClientMessage =
+            serde_json::from_str(r#"{"type":"mcp","payload":{"jsonrpc":"2.0","id":1}}"#).unwrap();
+        let ClientMessage::Mcp(mcp) = mcp else {
+            panic!("应为 Mcp: {mcp:?}");
+        };
+        assert!(mcp.payload.is_some());
+
+        let ping: ClientMessage = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        assert_eq!(ping, ClientMessage::Ping(Ping {}));
+    }
+
+    /// 契约 C2：下行 `stt` 必须携带 text，并透传 session_id。
+    #[test]
+    fn parses_stt_downlink_with_text_and_session() {
+        let m: ServerMessage =
+            serde_json::from_str(r#"{"type":"stt","text":"今天天气不错","session_id":"sess-1"}"#)
+                .unwrap();
+        let ServerMessage::Stt(p) = m else {
+            panic!("应为 Stt: {m:?}");
+        };
+        assert_eq!(p.text.as_deref(), Some("今天天气不错"));
+        assert_eq!(p.session_id.as_deref(), Some("sess-1"));
+    }
+
+    /// 契约 C3：下行 `tts.state` 只允许 start / sentence_start / sentence_end / stop。
+    #[test]
+    fn parses_all_tts_states_downlink() {
+        for (raw, expect) in [
+            (r#"{"type":"tts","state":"start"}"#, TtsState::Start),
+            (
+                r#"{"type":"tts","state":"sentence_start","text":"你好"}"#,
+                TtsState::SentenceStart,
+            ),
+            (
+                r#"{"type":"tts","state":"sentence_end","text":"你好"}"#,
+                TtsState::SentenceEnd,
+            ),
+            (r#"{"type":"tts","state":"stop"}"#, TtsState::Stop),
+        ] {
+            let m: ServerMessage = serde_json::from_str(raw).unwrap();
+            let ServerMessage::Tts(t) = m else {
+                panic!("应为 Tts: {m:?}");
+            };
+            assert_eq!(t.state, expect, "raw={raw}");
+        }
+        // 非法 state 必须被拒绝，而不是静默落到某个默认值
+        assert!(
+            serde_json::from_str::<ServerMessage>(r#"{"type":"tts","state":"bogus"}"#).is_err()
+        );
+    }
+
+    /// 契约 C4：未建模的 `server` 文本类型走 `Unknown` 分支（前向兼容，不 panic）。
+    #[test]
+    fn unmodeled_server_type_parses_as_unknown() {
+        let m: ClientMessage = serde_json::from_str(r#"{"type":"server"}"#).unwrap();
+        assert_eq!(m, ClientMessage::Unknown);
+        let m: ServerMessage = serde_json::from_str(r#"{"type":"server"}"#).unwrap();
+        assert_eq!(m, ServerMessage::Unknown);
+    }
 }

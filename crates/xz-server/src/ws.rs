@@ -15,12 +15,13 @@ use xz_protocol::json::{ClientMessage, Listen, ServerMessage};
 
 use crate::AppState;
 
-pub async fn handle_ws(
-    ws: WebSocketUpgrade,
-    headers: HeaderMap,
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> impl IntoResponse {
-    let device_id = headers
+/// 缺 `device-id` 请求头时回给设备的文本。与上游 `websocket_server.py` 的提示语义一致：
+/// 先回可读文案再关闭连接，**不得返回 HTTP 500**。
+pub const MISSING_DEVICE_ID_PROMPT: &str = "端口正常，如需测试连接，请携带 device-id";
+
+/// 从握手请求头取设备标识：优先 `device-id`，其次 `x-device-id`（设备兼容回退，依据见 AGENTS.md）。
+pub fn device_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
         .get("device-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
@@ -29,14 +30,19 @@ pub async fn handle_ws(
                 .get("x-device-id")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
-        });
-    match device_id {
+        })
+}
+
+pub async fn handle_ws(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl IntoResponse {
+    match device_id_from_headers(&headers) {
         Some(id) => ws.on_upgrade(move |socket| session(socket, id, state)),
         None => ws.on_upgrade(|mut socket| async move {
             let _ = socket
-                .send(Message::Text(
-                    "端口正常，如需测试连接，请携带 device-id".into(),
-                ))
+                .send(Message::Text(MISSING_DEVICE_ID_PROMPT.into()))
                 .await;
             let _ = socket.send(Message::Close(None)).await;
         }),
@@ -184,6 +190,32 @@ close_connection_no_voice_time: 120
         }
     }
 
+    /// 契约 C2：设备上报与服务端默认不同的参数时必须回显设备值（24k/60ms ESP32 用例）。
+    #[tokio::test]
+    async fn hello_echoes_esp32_24k_params_not_server_default() {
+        let state = AppState { config: cfg() }; // 服务端配置是 16000/40
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: Some(xz_core::audio::AudioParams {
+                sample_rate: 24000,
+                channels: 1,
+                frame_duration: 60,
+                format: "opus".into(),
+            }),
+            features: Default::default(),
+        });
+        let Some(ServerMessage::Hello(h)) = handle_client_message(&hello, &state).await else {
+            panic!("应回 server hello");
+        };
+        let p = h.audio_params.expect("必须回显 audio_params");
+        assert_eq!(
+            (p.sample_rate, p.frame_duration),
+            (24000, 60),
+            "不得强制替换成服务端默认 16000/40"
+        );
+    }
+
     #[tokio::test]
     async fn listen_start_is_silent() {
         let state = AppState { config: cfg() };
@@ -192,5 +224,93 @@ close_connection_no_voice_time: 120
             mode: Default::default(),
         });
         assert!(handle_client_message(&msg, &state).await.is_none());
+    }
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                k.parse::<axum::http::HeaderName>().unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    /// 契约 B1：缺 device-id / x-device-id 时返回 None，接入层据此回文案并关闭连接（非 500）。
+    #[test]
+    fn missing_device_id_yields_none_and_fixed_prompt() {
+        let h = hm(&[("client-id", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")]);
+        assert_eq!(device_id_from_headers(&h), None);
+        assert_eq!(
+            MISSING_DEVICE_ID_PROMPT,
+            "端口正常，如需测试连接，请携带 device-id"
+        );
+        // 提示文案必须是可读文本，且指明需要携带的请求头
+        assert!(MISSING_DEVICE_ID_PROMPT.contains("device-id"));
+    }
+
+    /// 契约 B2：device-id 优先，x-device-id 作为兼容回退。
+    #[test]
+    fn device_id_prefers_device_id_header_and_falls_back() {
+        let h = hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]);
+        assert_eq!(
+            device_id_from_headers(&h).as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        let h = hm(&[("x-device-id", "11:22:33:44:55:66")]);
+        assert_eq!(
+            device_id_from_headers(&h).as_deref(),
+            Some("11:22:33:44:55:66")
+        );
+        let h = hm(&[
+            ("device-id", "aa:bb:cc:dd:ee:ff"),
+            ("x-device-id", "11:22:33:44:55:66"),
+        ]);
+        assert_eq!(
+            device_id_from_headers(&h).as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+    }
+
+    /// 契约 C5：server hello 必须带非空 session_id、transport=websocket，且 type=hello。
+    #[tokio::test]
+    async fn server_hello_contains_session_id_and_transport() {
+        let state = AppState { config: cfg() };
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: None,
+            features: Default::default(),
+        });
+        let reply = handle_client_message(&hello, &state).await.unwrap();
+        let v = serde_json::to_value(&reply).unwrap();
+        assert_eq!(v["type"], "hello");
+        assert_eq!(v["transport"], "websocket");
+        assert!(
+            v["session_id"].as_str().is_some_and(|s| !s.is_empty()),
+            "server hello 必须携带非空 session_id: {v}"
+        );
+    }
+
+    /// 契约 C6：设备未上报 audio_params 时才回落到服务端配置（上报了就必须回显）。
+    #[tokio::test]
+    async fn hello_without_audio_params_falls_back_to_config() {
+        let state = AppState { config: cfg() };
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: None,
+            features: Default::default(),
+        });
+        let Some(ServerMessage::Hello(h)) = handle_client_message(&hello, &state).await else {
+            panic!("应回 server hello");
+        };
+        let p = h.audio_params.expect("必须携带 audio_params");
+        assert_eq!(
+            (p.sample_rate, p.channels, p.frame_duration),
+            (16000, 1, 40)
+        );
+        assert_eq!(p.format, "opus");
     }
 }

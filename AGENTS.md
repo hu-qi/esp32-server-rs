@@ -4,6 +4,9 @@
 
 ## 1. 不可破坏的契约
 
+> **完整契约清单与对应测试见 [`docs/contracts/PROTOCOL_CONTRACT.md`](docs/contracts/PROTOCOL_CONTRACT.md)。**
+> 本节是摘要；两处冲突时以契约文档 + 测试为准，并在同一 PR 内修正另一处，避免口径漂移。
+
 设备端固件（ESP32 小智、小鸿 WS63）是**已发布的第三方客户端**，我们无权要求它们改代码。因此：
 
 - **OTA 接口**：路径 `/xiaozhi/ota/`，GET/POST 均可；响应字段见 `xz-protocol/src/ota.rs`。未配置 MQTT 网关时**不得**输出 `mqtt` 键（否则设备按错误网关连接）。

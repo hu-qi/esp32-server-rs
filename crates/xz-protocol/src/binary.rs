@@ -201,4 +201,61 @@ mod tests {
             FrameError::TooShort { len: 3, needed: 4 }
         );
     }
+
+    /// 契约 E1：v1 = 8 字节头 `u16 version | u16 type | u32 reserved`，无 timestamp。
+    #[test]
+    fn v1_header_is_8_bytes_with_type_at_bytes_2_to_4() {
+        let mut buf = [0u8; 16];
+        buf[0..2].copy_from_slice(&1u16.to_be_bytes()); // version = 1
+        buf[2..4].copy_from_slice(&TYPE_JSON.to_be_bytes()); // type
+        buf[4..8].copy_from_slice(&0xdead_beefu32.to_be_bytes()); // reserved，解析必须忽略
+        buf[8..].copy_from_slice(b"payload!");
+        let f = AudioFrame::parse_v1(&buf).unwrap();
+        assert_eq!(f.kind, TYPE_JSON);
+        assert_eq!(f.timestamp_ms, None, "v1 头没有 timestamp 字段");
+        assert_eq!(f.payload, b"payload!");
+        assert_eq!(ProtocolVersion::V1.header_len(), 8);
+    }
+
+    /// 契约 E2：v2 = 16 字节头，timestamp 位于字节 8..12，payload_size 位于 12..16。
+    #[test]
+    fn v2_header_places_timestamp_at_bytes_8_to_12() {
+        let payload = b"\x01\x02\x03";
+        let frame = AudioFrame::encode_v2(TYPE_AUDIO, 0x0102_0304, payload);
+        assert_eq!(frame.len(), 16 + 3);
+        assert_eq!(&frame[0..2], &2u16.to_be_bytes(), "首字段 version=2");
+        assert_eq!(&frame[2..4], &TYPE_AUDIO.to_be_bytes(), "type 在字节 2..4");
+        assert_eq!(
+            &frame[8..12],
+            &0x0102_0304u32.to_be_bytes(),
+            "timestamp 在字节 8..12（大端）"
+        );
+        assert_eq!(
+            &frame[12..16],
+            &(payload.len() as u32).to_be_bytes(),
+            "payload_size 在字节 12..16（大端）"
+        );
+        let parsed = AudioFrame::parse_v2(&frame).unwrap();
+        assert_eq!(parsed.timestamp_ms, Some(0x0102_0304));
+        assert_eq!(ProtocolVersion::V2.header_len(), 16);
+    }
+
+    /// 契约 E3：v3 = 4 字节头 `u8 type | u8 reserved | u16 payload_size`，无 timestamp。
+    #[test]
+    fn v3_header_is_4_bytes_without_timestamp() {
+        let buf = [TYPE_SPEEX as u8, 0x00, 0x00, 0x03, 0xaa, 0xbb, 0xcc];
+        let f = AudioFrame::parse_v3(&buf).unwrap();
+        assert_eq!(f.kind, TYPE_SPEEX);
+        assert_eq!(f.timestamp_ms, None);
+        assert_eq!(f.payload, &[0xaa, 0xbb, 0xcc]);
+        assert_eq!(ProtocolVersion::V3.header_len(), 4);
+        // payload_size 与实际不符时必须报错
+        assert_eq!(
+            AudioFrame::parse_v3(&[0, 0, 0, 9, 1]).unwrap_err(),
+            FrameError::PayloadMismatch {
+                declared: 9,
+                actual: 1
+            }
+        );
+    }
 }

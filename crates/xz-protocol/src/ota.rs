@@ -36,6 +36,12 @@ pub struct Websocket {
 pub struct Firmware {
     pub version: String,
     pub url: String,
+    /// 固件字节数；设备要求为正整数，否则整包解析失败（小鸿 `ota.c:568-602`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// 固件 SHA-256，设备要求 64 位小写/大写十六进制（小鸿 `ota.c:568-602`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// MQTT 网关下发配置。client_id 规则为 `group_id@@@mac@@@mac`（见上游 ota_handler）。
@@ -87,11 +93,77 @@ mod tests {
             firmware: Some(Firmware {
                 version: "1.6.1".into(),
                 url: "http://x/firmware/1.6.1.bin".into(),
+                ..Default::default()
             }),
             ..Default::default()
         };
         let v: serde_json::Value = serde_json::to_value(&r).unwrap();
         assert_eq!(v["firmware"]["version"], "1.6.1");
         assert_eq!(v["firmware"]["url"], "http://x/firmware/1.6.1.bin");
+    }
+
+    /// 契约 A6：下发 firmware 时 size 必须是正整数、sha256 必须是 64 位十六进制。
+    #[test]
+    fn firmware_check_response_carries_positive_size_and_64_hex_sha256() {
+        let sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert_eq!(sha256.len(), 64);
+        let r = OtaResponse {
+            firmware: Some(Firmware {
+                version: "1.6.1".into(),
+                url: "https://x/firmware/1.6.1_ota.bin".into(),
+                size: Some(1_048_576),
+                sha256: Some(sha256.into()),
+            }),
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["firmware"]["size"], 1_048_576);
+        assert_eq!(v["firmware"]["sha256"].as_str().unwrap().len(), 64);
+        assert!(v["firmware"]["sha256"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .all(|c| c.is_ascii_hexdigit()));
+        // 未配置固件时不输出 firmware 键（设备不会收到空升级信息）
+        let empty = serde_json::to_value(OtaResponse::default()).unwrap();
+        assert!(empty.get("firmware").is_none());
+    }
+
+    /// 契约 A7：未配置 MQTT 网关时响应中不得出现 `mqtt` 键（否则设备按错误网关连接）。
+    #[test]
+    fn response_never_serializes_mqtt_without_gateway_config() {
+        let r = OtaResponse {
+            server_time: Some(ServerTime {
+                timestamp: 0,
+                timezone_offset: 8,
+            }),
+            websocket: Some(Websocket {
+                url: "ws://host:8000/xiaozhi/v1/".into(),
+                token: None,
+                version: Some(1),
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(
+            v.get("mqtt").is_none(),
+            "未配置 MQTT 时不得出现 mqtt 键: {v}"
+        );
+        assert_eq!(v["websocket"]["version"], 1);
+        assert_eq!(v["server_time"]["timezone_offset"], 8);
+        // 配了网关时才允许出现，且字段齐全
+        let with = OtaResponse {
+            mqtt: Some(Mqtt {
+                endpoint: "mqtt://broker:1883".into(),
+                client_id: "gid@@@mac@@@mac".into(),
+                username: "u".into(),
+                password: "p".into(),
+                publish_topic: "p".into(),
+                subscribe_topic: "s".into(),
+            }),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["mqtt"]["client_id"], "gid@@@mac@@@mac");
     }
 }
