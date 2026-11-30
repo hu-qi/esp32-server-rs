@@ -37,8 +37,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # 2) 拷入真实源码并构建。依赖已在缓存/上一层编译完成，此处只编 workspace crate。
 COPY crates ./crates
 
+# cargo 以 mtime 判断新鲜度：上一层空壳产物的时间戳比刚 COPY 进来的源码新，
+# 不显式 touch 就会把真源码当作"已编译"直接沿用空壳二进制（镜像启动即退出码 0，
+# /healthz 永远不会监听，CI 冒烟会抓到）。touch 强制重编 workspace crate，
+# 依赖层缓存不受影响。
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
+    find crates -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -exec touch {} + && \
     cargo build --release --locked --bin xiaozhi-rs && \
     install -m 0755 target/release/xiaozhi-rs /usr/local/bin/xiaozhi-rs
 
