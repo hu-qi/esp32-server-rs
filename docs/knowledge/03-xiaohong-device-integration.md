@@ -104,7 +104,7 @@
 
 【代码】`ota_check_task`（`ota.c:1036-1230`）：
 1. `ota_run_check_version_http`（3 次重试、间隔 1s，`:948-971`）POST `get_ota_url()`；
-2. 解析响应：`firmware.version/url/size/sha256`、`websocket.url/token/version`、`activation.message/code/challenge/timeout_ms`、`server_time`（`ota_parse_check_response`，`:604-730`；**`firmware.size` 必须是正整数、`sha256` 必须 64 位十六进制，否则整包解析失败**，`:568-602`）；
+2. 解析响应：`firmware.version/url/size/sha256`、`websocket.url/token/version`、`activation.message/code/challenge/timeout_ms`、`server_time`（`ota_parse_check_response`）。**固件元数据校验按固件代际不同**：第一代 `xiaohong` 有 `ota_parse_firmware_metadata`（`xiaohong/src/ota/ota.c:568-602`），`size` 必须正整数、`sha256` 必须 64 hex，非法即**整包解析失败**；**SE（`xiaohong-se`）的 `ota.c` 不解析这两个字段**（仅读 `version`/`url`，见 `xiaohong-se/.../ota.c:603-613`），下发非法值不会导致 SE 失败，但第一代会被打挂。服务端按「最严格的一代」校验即可（`Firmware::validate`）；
 3. `check_fw_version()` 比较 `firmware.version` 与 `FW_VERSION`（按 `0xMMmmpp`），新版本则写 `set_ota_firmware_address` → 通知 Main 走 `ota_fw_upgrade`；
 4. 有 `activation.challenge` → `POST /activate`，body `{"algorithm":"hmac-sha256","serial_number":dev_id,"challenge":...,"hmac":""}`（`ota_build_activation_json`，`ota.c:732-760`；**hmac 恒为空**，WS63 无硬件密钥）；最多 20 轮，200 即成功，202 等 8s 再试（`:1124-1175`）；
 5. 激活后二次 `CheckVersion` 刷新 token（`:1180-1200`），空 body 时回退首次结果；
@@ -118,17 +118,36 @@
 
 ---
 
-## 5. 连接策略：为何对 tenclass 用 TLS1.2、对 xh-ota 用 TLS1.3
+## 5. 连接策略：TLS1.2（mbedTLS 纯 RSA）与 TLS1.3（mongoose 内建）双栈
 
 【代码】根因（`ota.c:75-99` 与 `tls_mbed.h:24-60`、`BUILD.gn:193-201`）：
 - mongoose 内建 TLS（`MG_TLS_BUILTIN`）**只实现 TLS1.3**；
-- 小智系后台（`api.tenclass.net` / `atomvoice.atomgit.com`）**只支持 TLS1.2**，直连收 `alert 70`；
+- 小智系**上游域名**（`api.tenclass.net` / `atomvoice.atomgit.com`）只支持 TLS1.2，故设备对命中判据的 URL 走 mbedTLS；自建后台不必是 TLS1.2（见 5.1）；
 - 但 ELF 实际链接的 SDK 自建 mbedtls 3.1.0 **缺 ECDHE-RSA 套件**（被 `#undef`），而 `xh-ota.atomgit.com` **只接受 ECDHE-RSA** ⇒ 不能整体切 mbedtls；
 - 该库恰好保留**纯 RSA 套件**，小智后台接受纯 RSA ⇒ 结论：**小智系走 mbedtls TLS1.2（纯 RSA），xh-ota 走 mongoose TLS1.3**。
 
-【代码】判断函数 `ota_url_needs_tls12()` 位于 **`ota/ota.c:101-115`**，规则是 URL 子串命中三条之一：`"tenclass"`、`"atomvoice"`、`"/xiaozhi/"`（`ota.c:95-98`）。**三处共用同一判据**（`ota.c:73-84` 注释）：① `ota_make_client_id()`（Client-Id 是否派生成 UUID）；② `ota_http.c:916-922` `ota_url_use_mbedtls_tls()`（OTA HTTPS 走哪条）；③ `agent_task.c:557-560` `ws_url_needs_tls12()`（语音 WSS 走 `ws_tls` 还是 mongoose）。`http_lfs_download.c:1626-1643` 另有一套按**域名后缀**判断（`atomvoice.atomgit.com` / `tenclass.net`）的分发，供字库/固件下载使用。
+【代码】判断函数 `ota_url_needs_tls12()` 第一代位于 **`xiaohong/src/ota/ota.c:101-112`**（子串 `"tenclass"`、`"atomvoice"`、`"/xiaozhi/"`，`:95-98`）；SE 位于 **`xiaohong-se/xiaohong/src/ota/ota.c`**，子串只剩 `"atomvoice"`（`:52-56`，其余两项已注释）。**三处共用同一判据**（`ota.c:73-84` 注释）：① `ota_make_client_id()`（Client-Id 是否派生成 UUID）；② `ota_http.c:916-922` `ota_url_use_mbedtls_tls()`（OTA HTTPS 走哪条）；③ `agent_task.c:557-560` `ws_url_needs_tls12()`（语音 WSS 走 `ws_tls` 还是 mongoose）。`http_lfs_download.c:1626-1643` 另有一套按**域名后缀**判断（`atomvoice.atomgit.com` / `tenclass.net`）的分发，供字库/固件下载使用。
 
 【代码】反例（必须不命中）：`https://xh-ota.atomgit.com/xiaohong/ota/` 无上述子串、路径是 `/xiaohong/` ⇒ 继续走 mongoose TLS1.3，零回归（`ota.c:91-93`）。
+
+### 5.1 自建服务器该走哪条 TLS 通路（**两代固件判据不同**）
+
+设备选择 TLS 后端的唯一依据是**拷来的 URL 是否命中判据子串**，不是「服务端叫什么」。两代固件子串不同，同一 URL 可能落到不同通路：
+
+| 自建 URL 形态 | 第一代 `xiaohong` | 第二代 `xiaohong-se` |
+|---|---|---|
+| 含 `/xiaozhi/`（如 `https://your.host/xiaozhi/ota/`） | 命中 → **TLS1.2 纯 RSA** | **不命中**（`/xiaozhi/` 已注释）→ **TLS1.3** |
+| 含 `atomvoice` | 命中 → TLS1.2 纯 RSA | 命中 → TLS1.2 纯 RSA |
+| 其它（如 `/xiaohong/ota/`、自有域名） | 不命中 → **TLS1.3** | 不命中 → **TLS1.3** |
+
+- 判据源码：第一代 `xiaohong/src/ota/ota.c:95-98`；SE `xiaohong-se/xiaohong/src/ota/ota.c:52-56`（`"tenclass"` 与 `"/xiaozhi/"` 都被注释掉，只剩 `"atomvoice"`）。
+- 语音 `wss://` 复用同一判据，但 SE 额外要求 URL 以 `wss://` 开头（`xiaohong-se/.../agent_task.c:526-530`）；第一代无此前缀限制（`xiaohong/.../agent_task.c:557-559`）。
+- **两条通路的服务端要求不同**：
+  - TLS1.2 通路（mbedTLS）：必须提供 `TLS_RSA_WITH_*` **静态 RSA** 套件（该 mbedtls 被 `#undef` 掉 ECDHE-RSA）。
+  - TLS1.3 通路（mongoose 内置）：ClientHello 固定 `supported_versions=[0x0304]`、cipher 固定 `TLS_CHACHA20_POLY1305_SHA256`（`MG_ENABLE_CHACHA20` 默认 1，`protocols/mongoose/mongoose.h:1096-1097`；数组见 `mongoose.c:12717`）。**服务端必须支持 TLS1.3，且不得裁掉 CHACHA20**。
+- 因此「小鸿只能 TLS1.2」是**过窄的结论**：只有 `atomvoice`/`/xiaozhi/` 这类 URL 才成立。自建后台最常见的是 TLS1.3 形态。
+
+【实测】用 OpenSSL（`mozilla_intermediate_v5` 打底 + 含静态 RSA 的 cipher list + 最低 TLS1.2）与「仅 TLS1.3 + 仅 CHACHA20」的客户端握手可成功；反过来若把 TLS1.3 套件裁到只剩 AES-GCM，则该客户端会失败。
 
 ---
 
@@ -172,7 +191,7 @@
 | # | 要求 | 代码依据 |
 |---|------|----------|
 | 1 | **必须 WSS（TLS）**：`wss://` 或 `https://` 才会挂 TLS；`ws://` 明文仅 mongoose 通路可用但 `ws_tls` 明确拒绝明文 | `ws_tls_client.c:714-720`（`ws:// not supported`）；`xh_tls.c:226-229` |
-| 2 | **服务端若是小智系（tenclass/atomvoice/xiaozhi 路径）必须支持 TLS1.2 + 纯 RSA 套件**（不能只开 ECDHE-RSA/TLS1.3） | `BUILD.gn:229-231`（SDK mbedtls 无 ECDHE-RSA）；`ota.c:95-98` |
+| 2 | **TLS 口径按固件代际**：仅当 URL 命中判据子串才走 mbedTLS TLS1.2（纯 RSA，无 ECDHE-RSA）。第一代判据 `tenclass`/`atomvoice`/**`/xiaozhi/`**（`xiaohong/src/ota/ota.c:95-98`）；**SE 仅 `atomvoice`**（`xiaohong-se/.../ota.c:52-56`，`/xiaozhi/` 已注释）。**未命中 → mongoose 内建 TLS，只实现 TLS1.3**（ClientHello 固定 `0x0304` + `TLS_CHACHA20_POLY1305_SHA256`） | 第一代 `BUILD.gn:229-231`、`ota.c:95-98`；SE `xiaohong-se/.../ota.c:52-56`、`protocols/mongoose/mongoose.c:12717` |
 | 3 | **xh-ota 类后台必须支持 TLS1.3 + ECDHE-RSA**，设备内嵌 CA 为 ISRG Root X1 | `ota.c:95-98`（不命中→mongoose）；`xh_tls.c:154-157`、`:238-255` |
 | 4 | **证书链必须能被内嵌 3 根 CA 校验**（ISRG X1 / DigiCert Global Root G2 / Certum Trusted Network CA），且严格校验主机名 | `xh_tls.c:34-71`、`:255`（`skip_verification=0`）；`tls_mbed.c:364` |
 | 5 | **音频固定 16kHz / 单声道 / Opus / 40ms 帧声明**；上行帧是 CI1302 80B Opus，设备声明 `frame_duration=40`，不做重采样/重打包 | `mongoose_protocol.c:221-238`；`ws_tls_protocol.c:107-124`；`agent_task.c:61-64` |
@@ -183,8 +202,8 @@
 | 10 | **hello 只声明 text_delta/text_sentence**：服务端不能依赖 mcp/aec 能力；设备不发 `mcp` 消息、不填 `features.mcp` | `mongoose_protocol.c:226-229`；`protocol.c:154-162`（无调用点） |
 | 11 | **OTA 头字段**：`Device-Id`、`Client-Id`、`Activation-Version: 1`、`User-Agent: xiaohong-ota/1.0`、`Accept-Language: zh-CN`；`X-Tenant-Id`/`Serial-Number` 仅在赋值时出现 | `ota_http.c:409-556`、`:477-486`、`:527-534`；`net_ble_prov.c:331` |
 | 12 | **Client-Id 在小智系后台必须是 UUID v4 形状**（MAC 形式会被 400）；非小智后台原样 MAC | `ota.c:64-72`、`:168-220` |
-| 13 | **OTA JSON 的 `firmware.size`（正整数）/`sha256`（64 hex）必须严格合法**，否则整包解析失败；压缩包模式要求下载长度与 `size` 一致 | `ota.c:568-602`；`ota_fw_upgrade.c:1230-1238` |
-| 14 | **不能下发大 payload**：WS_TLS 单消息聚合上限 2048B、单帧 ≤4096B、发送 ≤8192B；mongoose `MG_IO_SIZE=4096` | `ws_tls_client.c:45-55`、`:388-400`；`BUILD.gn:205` |
+| 13 | **OTA JSON 的 `firmware.size`（正整数）/`sha256`（64 hex）必须严格合法**（**仅第一代固件**会因非法值整包失败；SE 不解析）。压缩包模式要求下载长度与 `size` 一致 | 第一代 `xiaohong/src/ota/ota.c:568-602`、`ota_fw_upgrade.c:1230-1238`；SE 无此校验（`xiaohong-se/.../ota.c:603-613`） |
+| 14 | **不能下发大 payload**：WS_TLS 通路单帧与分片聚合上限均为 **2048B**（`WS_TLS_MSG_BUF_MAX`，超限设备直接断开）、读缓冲 4096B、发送缓冲 8192B；mongoose 通路 `MG_IO_SIZE=4096` | `ws_tls_client.c:45-55`、`:437`（单帧）、`:474-478`（聚合）；`BUILD.gn:123`（SE）/`:205`（第一代） |
 
 补充说明（同样属于硬约束，计入上表依据）：
 - **WS 帧必须服务端不掩码**（收到掩码帧按协议错误断开），客户端侧必须掩码（`ws_tls_client.c:356-368`、`:243-262`）；
