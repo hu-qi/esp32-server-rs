@@ -111,13 +111,12 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
                         }
 
                         if matches!(parsed, ClientMessage::Abort(_)) {
-                            // abort 必须立刻生效：先自增代次使在途帧失效，再通知 actor 清状态。
+                            // abort 必须立刻生效：先自增代次使在途帧失效，再通知 actor。
+                            // actor 会用**新代次**发 `tts stop`（上游 abortHandle.py:12-17），
+                            // 因此这里不再清空输出通道，否则 stop 会被一并丢弃。
                             abort.abort();
                             if let Some(tx) = &command_tx {
                                 let _ = tx.send(SessionCommand::Abort).await;
-                            }
-                            if let Some(rx) = output_rx.as_mut() {
-                                while rx.try_recv().is_ok() {}
                             }
                             continue;
                         }

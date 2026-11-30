@@ -75,8 +75,8 @@
 | ID | 契约 | 冻结内容 | 测试函数 |
 |---|---|---|---|
 | D4 | **类型枚举** | `hello`（server hello）/ `stt` / `tts` / `llm` / `iot` / `mcp`；未建模类型 → `Unknown` | `xz_protocol::json::tests::unmodeled_server_type_parses_as_unknown`、`xz_protocol::json::tests::parses_stt_downlink_with_text_and_session` |
-| D5 | **`stt`** | 必须带 `text`；可选 `session_id` 透传 | `xz_protocol::json::tests::parses_stt_downlink_with_text_and_session` |
-| D6 | **`tts.state` 取值** | 仅 `start` / `sentence_start` / `sentence_end` / `stop`；`text` 在 `sentence_start|sentence_end` 携带；非法 state 必须报错，不得静默落默认值 | `xz_protocol::json::tests::parses_all_tts_states_downlink`、`xz_protocol::json::tests::serializes_tts_and_llm_frames_for_device` |
+| D5 | **`stt`** | 必须带 `text`；可选 `session_id` 透传；`text` 按上游 `textUtils.get_string_no_punctuation_or_emoji` **剥首尾空格/标点/emoji**（`textUtils.py:42-83`，只剥首尾） | `xz_protocol::json::tests::parses_stt_downlink_with_text_and_session`、`xz_server::session::tests::strip_edge_punctuation_matches_upstream` |
+| D6 | **`tts.state` 取值** | 上游**实际只发** `start` / `sentence_start` / `stop`（`sendAudioHandle.py:25-51`、`abortHandle.py:12-17`、`helloHandle.py:98`；全仓无 `sentence_end` 构造点）。解析层保留 `sentence_end` 仅为前向兼容；**服务端不得下发**。`text` 仅在 `sentence_start` 携带；非法 state 必须报错，不得静默落默认值 | `xz_protocol::json::tests::parses_all_tts_states_downlink`、`xz_protocol::json::tests::serializes_tts_and_llm_frames_for_device`、`xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`（断言不出现 sentence_end） |
 | D7 | **`llm`** | `body.text`（实现为 `text` 字段）为 emoji；序列化必须含 `"type":"llm"` | `xz_protocol::json::tests::serializes_tts_and_llm_frames_for_device` |
 
 ---
@@ -113,13 +113,13 @@ provider 能力边界在 `xz-provider`，协议编解码复用 `xz-protocol`。
 
 | ID | 契约 | 冻结内容 | 测试函数 |
 |---|---|---|---|
-| G1 | **状态机** | `Idle → Listening → Thinking → Speaking → Idle`；`listen start` 进 Listening，VAD 句尾进 Thinking，首个下行音频进 Speaking，`tts stop` 后回 Idle | `xz_server::session::tests::state_machine_follows_idle_listening_thinking_speaking` |
-| G2 | **abort 语义** | `abort` 从任意状态立即回 Idle；自增代次后，旧代次的所有下行（文本与二进制）都被丢弃 | `xz_server::session::tests::abort_forces_idle_from_any_state`、`xz_server::session::tests::abort_prevents_further_binary_downlink`、`xz_server::session::tests::abort_mid_turn_stops_before_audio` |
+| G1 | **状态机** | `Idle → Listening → Thinking → Speaking → Idle`；`listen start` 进 Listening，`listen stop` 冲刷 ASR 后进 Thinking（不再是服务端 VAD 句尾），首个下行音频进 Speaking，`tts stop` 后回 Idle | `xz_server::session::tests::state_machine_follows_idle_listening_thinking_speaking` |
+| G2 | **abort 语义** | `abort` 从任意状态立即回 Idle；自增代次后旧代次的在途下行被丢弃；**但必须额外下发一条 `tts stop`**（以新代次发送，上游 `abortHandle.py:12-17`；设备据此结束 SPEAKING） | `xz_server::session::tests::abort_forces_idle_from_any_state`、`xz_server::session::tests::abort_stops_binary_downlink_and_emits_tts_stop`、`xz_server::session::tests::abort_mid_turn_stops_before_audio` |
 | G3 | **上行帧解析** | 用 OTA 协商的 `websocket.version` 调 `AudioFrame::parse`，不得按首字节嗅探；仅 `type=audio(0)` 进入 VAD/ASR | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`（v2 用例） |
 | G4 | **下行音频帧** | 按协商版本编码：v1 裸 opus / v2 `encode_v2`（16B 头、单调 timestamp）/ v3 `encode_v3`；集成用例逐帧断言 v2 头合法，时间戳按 hello 的 `frame_duration` 递增 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::downlink_timestamps_follow_device_frame_duration` |
-| G5 | **下行文本顺序** | 先 `stt{text}`，再 `tts start`，每句 `tts sentence_start` → 音频帧 → `tts sentence_end`，末帧后保留 ≥200ms 尾窗再发 `tts stop` | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::default_tail_window_is_at_least_200ms` |
+| G5 | **下行文本顺序** | 先 `stt{text}`，再 `tts start`，每句 `tts sentence_start` → 音频帧（**不发 `sentence_end`**），末帧后保留 ≥200ms 尾窗再发 `tts stop` | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::default_tail_window_is_at_least_200ms` |
 | G6 | **provider 选择** | `selected_module.{VAD,ASR,LLM,TTS}` 缺失或配置名不存在时返回 `Error::Config` 并指明层与名称，不静默降级 | `xz_provider::factory::tests::missing_selected_module_reports_layer_and_name`、`xz_provider::factory::tests::unknown_provider_name_reports_missing_config_section`、`xz_provider::factory::tests::builds_all_fixture_providers` |
-| G7 | **WAV/Opus 最小链路** | 1 个 16kHz/16bit/单声道 WAV 样本可驱动「帧进 → VAD 切句 → ASR 文本 → LLM 分片 → TTS 音频帧」；当前 VAD/ASR/TTS 为 fixture，真实实现另立 Provider Issue | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
+| G7 | **WAV/Opus 最小链路** | 1 个 16kHz/16bit/单声道 WAV 样本可驱动「帧进 →（设备 `listen stop`）→ ASR 文本 → LLM 分片 → TTS 音频帧」。**判句触发点是 `listen stop`，不是服务端 VAD**：上游 `listenMessageHandler.py:38-58`、`asr/base.py:76-82` 由 stop 冲刷 ASR，VAD 只标记 `client_voice_stop`（`providers/vad/silero.py:104-109`）；小鸿亦在本地 VAD 段结束（0x0106）后才发 `listen stop`（`agent_task.c:875-905`）。服务端自做能量判句会造成一轮双触发。当前 VAD/ASR/TTS 为 fixture，真实实现另立 Provider Issue | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::listen_stop_alone_triggers_turn_without_server_vad` |
 
 ## 验证方式（CI 门禁）
 
@@ -140,7 +140,7 @@ cargo fmt --all -- --check
 | `xz-core` | 2 | 音频换算、配置解析 |
 | `xz-protocol` | 25 | OTA 响应模型、文本帧枚举、二进制帧头 |
 | `xz-provider` | 9 | provider 注册表、codec、fixture、selected_module 选择 |
-| `xz-server` | 24 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为、语音会话状态机/音频链路 |
+| `xz-server` | 26 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为、语音会话状态机/音频链路（listen stop 冲刷、abort 发 tts stop、stt 剥标点） |
 
 维护者改动任一契约条目时的步骤：
 

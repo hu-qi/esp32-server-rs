@@ -23,6 +23,63 @@ pub const TTS_TAIL_WINDOW: Duration = Duration::from_millis(200);
 
 const SYSTEM_PROMPT: &str = "你是一个简洁、友好的语音助手，回答尽量口语化且短。";
 
+/// 逐字复刻上游 `core/utils/textUtils.py:42-83` 的 `get_string_no_punctuation_or_emoji`：
+/// 只剥**首尾**的空格/中英标点/表情，保留中间标点。
+///
+/// `stt` 文本设备会直接上屏，上游就是剥过一遍再发的（`sendAudioHandle.py:340-342`）；
+/// 不剥会让「你好，」这类首尾标点出现在屏幕上。
+pub fn strip_edge_punctuation(text: &str) -> String {
+    /// 上游 `is_punctuation_or_emoji` 的固定标点集（`textUtils.py:58-83`）。
+    fn is_edge_punct(c: char) -> bool {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '，' | ','
+                    | '。'
+                    | '.'
+                    | '！'
+                    | '!'
+                    | '“'
+                    | '”'
+                    | '"'
+                    | '：'
+                    | ':'
+                    | '-'
+                    | '－'
+                    | '、'
+                    | '['
+                    | ']'
+                    | '【'
+                    | '】'
+            )
+            || is_emoji(c)
+    }
+    /// 上游 `EMOJI_RANGES`（`textUtils.py:31-39`）逐项复刻。
+    fn is_emoji(c: char) -> bool {
+        const RANGES: [(u32, u32); 7] = [
+            (0x1F600, 0x1F64F),
+            (0x1F300, 0x1F5FF),
+            (0x1F680, 0x1F6FF),
+            (0x1F900, 0x1F9FF),
+            (0x1FA70, 0x1FAFF),
+            (0x2600, 0x26FF),
+            (0x2700, 0x27BF),
+        ];
+        let cp = c as u32;
+        RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0;
+    while start < chars.len() && is_edge_punct(chars[start]) {
+        start += 1;
+    }
+    let mut end = chars.len();
+    while end > start && is_edge_punct(chars[end - 1]) {
+        end -= 1;
+    }
+    chars[start..end].iter().collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
     Idle,
@@ -161,22 +218,59 @@ impl VoiceSession {
         self.vad.reset();
     }
 
-    pub fn on_listen_stop(&mut self) {
+    /// 设备 `listen stop`：**ASR 的冲刷触发点**。
+    ///
+    /// 上游（`core/handle/textHandler/listenMessageHandler.py:38-58`、`asr/base.py:76-82`）
+    /// 的语义是：`listen stop` 到来自持做 ASR `finish`/`handle_voice_stop`，VAD 只用来
+    /// 标记 `client_voice_stop`（`providers/vad/silero.py:104-109`），**不直接触发下一轮**。
+    /// 小鸿设备也在本地 VAD 段结束（0x0106）后才发 `listen stop`（`agent_task.c:875-905`），
+    /// 所以服务端不再自己做能量判句——否则一轮对话会被两边 VAD 各触发一次。
+    pub async fn on_listen_stop(
+        &mut self,
+        token: &AbortToken,
+        sink: &mut dyn SessionSink,
+    ) -> Result<()> {
+        // 先冲刷 ASR：`Utterance` 必须从 Listening 态进入 Thinking，
+        // 若先转 ListenStop（Listening→Idle）会被状态机拦掉。
+        if let Some(text) = self.asr.finish().await? {
+            let text = strip_edge_punctuation(&text);
+            if !text.trim().is_empty() {
+                self.run_turn(text, token, sink).await?;
+            }
+        }
         self.state = next_state(self.state, SessionEvent::ListenStop);
         self.vad.reset();
+        Ok(())
     }
 
-    pub fn abort(&mut self) {
+    /// abort：立即作废在途输出，并**必须下发 `tts stop`**。
+    ///
+    /// 上游 `core/handle/abortHandle.py:12-17` 在 `clear_queues()` 后显式发
+    /// `{"type":"tts","state":"stop","session_id":...}`；设备据此结束 SPEAKING 状态
+    /// （`agent_task.c:441-455`）。只丢帧不发 stop 会让设备停在说话态。
+    pub async fn abort(&mut self, generation: u64, sink: &mut dyn SessionSink) -> Result<()> {
         self.state = next_state(self.state, SessionEvent::Abort);
         self.vad.reset();
+        self.emit(
+            sink,
+            generation,
+            OutputPayload::Text(ServerMessage::Tts(Tts {
+                state: TtsState::Stop,
+                text: None,
+                session_id: Some(self.session_id.clone()),
+            })),
+        )
+        .await
     }
 
-    /// 处理一个设备二进制帧：按协商版本解析 → 解码 → VAD → ASR，句尾触发一轮 LLM/TTS。
+    /// 处理一个设备二进制帧：按协商版本解析 → 解码 → VAD（仅观测）→ ASR 累积。
+    ///
+    /// **不在帧内触发轮次**：判句交给设备 `listen stop`（见 [`Self::on_listen_stop`]）。
     pub async fn push_frame(
         &mut self,
         buf: &[u8],
-        token: &AbortToken,
-        sink: &mut dyn SessionSink,
+        _token: &AbortToken,
+        _sink: &mut dyn SessionSink,
     ) -> Result<()> {
         if self.state != SessionState::Listening {
             return Ok(());
@@ -187,15 +281,9 @@ impl VoiceSession {
             return Ok(());
         }
         let pcm = self.decoder.decode(frame.payload)?;
-        let (_speech, segment_end) = self.vad.push(&pcm);
-        let _ = self.asr.feed(&pcm).await?;
-        if segment_end {
-            if let Some(text) = self.asr.finish().await? {
-                if !text.trim().is_empty() {
-                    self.run_turn(text, token, sink).await?;
-                }
-            }
-        }
+        // VAD 只用于观测语音活动（上游亦如此），不再作为 ASR 冲刷触发点。
+        let _ = self.vad.push(&pcm);
+        self.asr.feed(&pcm).await?;
         Ok(())
     }
 
@@ -215,7 +303,7 @@ impl VoiceSession {
             sink,
             generation,
             OutputPayload::Text(ServerMessage::Stt(TextPayload {
-                text: Some(text.clone()),
+                text: Some(strip_edge_punctuation(&text)),
                 session_id: Some(self.session_id.clone()),
             })),
         )
@@ -281,16 +369,8 @@ impl VoiceSession {
                             .timestamp_ms
                             .wrapping_add(self.audio_params.frame_duration);
                     }
-                    self.emit(
-                        sink,
-                        generation,
-                        OutputPayload::Text(ServerMessage::Tts(Tts {
-                            state: TtsState::SentenceEnd,
-                            text: Some(sentence.clone()),
-                            session_id: Some(self.session_id.clone()),
-                        })),
-                    )
-                    .await?;
+                    // 上游没有 `tts sentence_end`（`sendAudioHandle.py:25-51` 只发
+                    // start/sentence_start/stop），这里同样不发。
                     assistant_text.push_str(&sentence);
                 }
                 LlmChunk::ToolCall(_) => {}
@@ -375,8 +455,18 @@ pub fn spawn_session(
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::ListenStart => session.on_listen_start(token.generation()),
-                SessionCommand::ListenStop => session.on_listen_stop(),
-                SessionCommand::Abort => session.abort(),
+                SessionCommand::ListenStop => {
+                    if let Err(e) = session.on_listen_stop(&token, &mut sink).await {
+                        warn!(error = %e, "listen stop 处理失败");
+                    }
+                }
+                SessionCommand::Abort => {
+                    // abort 由 ws 层先自增代次再投递，这里用新代次发 stop，确保 stop 本身不被丢。
+                    let generation = token.generation();
+                    if let Err(e) = session.abort(generation, &mut sink).await {
+                        warn!(error = %e, "abort 收尾发 tts stop 失败");
+                    }
+                }
                 SessionCommand::Audio(buf) => {
                     if let Err(e) = session.push_frame(&buf, &token, &mut sink).await {
                         warn!(error = %e, "音频帧处理失败");
@@ -524,6 +614,10 @@ mod tests {
         AudioFrame::encode_v2(TYPE_AUDIO, 0, &payload)
     }
 
+    /// 一轮完整链路：帧进 →（设备 `listen stop`）→ ASR 文本 → LLM 分片 → TTS 音频帧。
+    ///
+    /// 判句由 `listen stop` 触发（与上游 `listenMessageHandler.py:38-58`、
+    /// 小鸿 `agent_task.c:875-905` 一致），VAD 不再自动断句。
     #[tokio::test]
     async fn wav_sample_drives_full_chain_with_v2_downlink_frames() {
         let mut session = session(Duration::ZERO);
@@ -544,6 +638,8 @@ mod tests {
             session.push_frame(&frame, &token, &mut sink).await.unwrap();
             ts += 40;
         }
+        // 设备在本地 VAD 段结束后才发 listen stop；服务端在此时才冲刷 ASR。
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
 
         let texts: Vec<&ServerMessage> = sink
             .outputs
@@ -553,8 +649,9 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // stt 文本按上游剥掉首尾标点：「你好，我是小鸿。」→「你好，我是小鸿」
         assert!(texts.iter().any(
-            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿。"))
+            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿"))
         ));
         assert!(texts
             .iter()
@@ -562,6 +659,13 @@ mod tests {
         assert!(texts
             .iter()
             .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Stop)));
+        // 上游没有 sentence_end：不得下发该状态
+        assert!(
+            !texts
+                .iter()
+                .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceEnd)),
+            "上游只发 start/sentence_start/stop，不得发明 sentence_end"
+        );
 
         let audio: Vec<&Vec<u8>> = sink
             .outputs
@@ -579,6 +683,29 @@ mod tests {
             assert_eq!(parsed.payload.len(), 8);
         }
         assert_eq!(session.state, SessionState::Idle);
+    }
+
+    /// 设备只发一帧、随后 `listen stop`：也必须完成一轮（不依赖服务端能量 VAD 判句）。
+    #[tokio::test]
+    async fn listen_stop_alone_triggers_turn_without_server_vad() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        // 单帧有声音频：能量 VAD 的 silence_frames=3 永远达不到
+        session
+            .push_frame(&frame_bytes(1200), &token, &mut sink)
+            .await
+            .unwrap();
+        assert!(sink.outputs.is_empty(), "帧内不得自行触发轮次");
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
+        assert!(
+            sink.outputs.iter().any(|o| matches!(
+                &o.payload,
+                OutputPayload::Text(ServerMessage::Stt(t)) if t.text.is_some()
+            )),
+            "listen stop 必须冲刷 ASR 并产出一轮"
+        );
     }
 
     /// 下行帧时间戳按设备 hello 上报的 frame_duration 递增（24k/60ms 用例），不使用服务端默认。
@@ -613,6 +740,7 @@ mod tests {
             let frame = AudioFrame::encode_v2(TYPE_AUDIO, 0, &payload);
             session.push_frame(&frame, &token, &mut sink).await.unwrap();
         }
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
         let timestamps: Vec<u32> = sink
             .outputs
             .iter()
@@ -626,9 +754,10 @@ mod tests {
         assert_eq!(timestamps, vec![0, 60, 120, 180]);
     }
 
-    /// abort 之后不得再下发任何二进制音频帧。
+    /// abort 之后不得再下发任何二进制音频帧；且**必须**下发一条 `tts stop`
+    /// （上游 `abortHandle.py:12-17`）。
     #[tokio::test]
-    async fn abort_prevents_further_binary_downlink() {
+    async fn abort_stops_binary_downlink_and_emits_tts_stop() {
         let mut session = session(Duration::ZERO);
         let token = AbortToken::new();
         session.on_listen_start(token.generation());
@@ -639,10 +768,26 @@ mod tests {
             .push_frame(&speech, &token, &mut sink)
             .await
             .unwrap();
-        assert!(sink.outputs.is_empty(), "句尾前不应有下行");
+        assert!(sink.outputs.is_empty(), "listen stop 前不应有下行");
 
-        // abort 后句尾到达：不得产出任何文本或二进制帧
         token.abort();
+        let generation = token.generation();
+        session.abort(generation, &mut sink).await.unwrap();
+        assert!(
+            sink.outputs.iter().any(|o| matches!(
+                &o.payload,
+                OutputPayload::Text(ServerMessage::Tts(t)) if t.state == TtsState::Stop
+            )),
+            "abort 必须下发 tts stop，否则设备停在 SPEAKING"
+        );
+        assert!(
+            !sink
+                .outputs
+                .iter()
+                .any(|o| matches!(o.payload, OutputPayload::Audio(_))),
+            "abort 不得附带音频"
+        );
+        // 旧代次在途输出仍会被 ws 层丢弃
         let before = sink.outputs.len();
         for _ in 0..3 {
             let silence = frame_bytes(0);
@@ -651,14 +796,21 @@ mod tests {
                 .await
                 .unwrap();
         }
+        assert_eq!(sink.outputs.len(), before, "abort 后不再产出");
+    }
+
+    /// 首尾标点/空格按上游剥掉，中间标点保留。
+    #[test]
+    fn strip_edge_punctuation_matches_upstream() {
+        assert_eq!(strip_edge_punctuation("你好，我是小鸿。"), "你好，我是小鸿");
+        assert_eq!(strip_edge_punctuation("  ，你好、世界！ "), "你好、世界");
+        assert_eq!(strip_edge_punctuation("a, b"), "a, b", "中间标点不动");
         assert_eq!(
-            sink.outputs.len(),
-            before,
-            "abort 之后不得再有下行输出（含二进制音频帧）"
+            strip_edge_punctuation("，？！，"),
+            "？",
+            "上游 punctuation_set 未列全角问号，故只剥两侧逗号"
         );
-        assert!(!sink.outputs[before..]
-            .iter()
-            .any(|o| matches!(o.payload, OutputPayload::Audio(_))));
+        assert_eq!(strip_edge_punctuation("🙂你好"), "你好");
     }
 
     /// 已在轮次中 abort：run_turn 在发出首个文本后即停止，不再发音频帧。
