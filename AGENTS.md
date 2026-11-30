@@ -44,7 +44,10 @@
 
 ## 5. 小鸿设备特别约定
 
-- 小鸿只支持 **TLS 1.2**（`ws_tls_protocol.c` 注释明确：tenclass 后台只支持 TLS1.2），部署 WSS 时不要只开 TLS1.3。
+- 小鸿 TLS **按 URL 命中的判据子串分两条通路**，不是「只能 TLS1.2」：
+  - 命中判据 → mbedTLS **TLS1.2 + 纯 RSA**（该 mbedtls 无 ECDHE-RSA）。第一代判据 `tenclass`/`atomvoice`/`/xiaozhi/`（`xiaohong/src/ota/ota.c:95-98`）；SE 仅 `atomvoice`（`xiaohong-se/.../ota.c:52-56`）。
+  - **未命中 → mongoose 内建 TLS1.3**（ClientHello 只发 `0x0304` + `TLS_CHACHA20_POLY1305_SHA256`）。自建域名（如 `/xiaohong/ota/`）走这条。
+  - 因此部署 WSS 要**同时**满足：允许 TLS1.3 且不裁掉 CHACHA20；若要覆盖命中判据的 URL，还要能协商静态 RSA 套件。详见 `docs/knowledge/03-...` §5.1。
 - 小鸿音频：**16000Hz / 单声道 / 40ms / opus**，服务端 ASR 入口按设备 hello 上报值初始化，不要假定 24k。
 - 小鸿 `Client-Id` 要求 **UUID 形式**，由 OTA 派生；服务端校验时不要拒绝非 MAC 形式的 client-id。
 - 小鸿 OTA 请求头：`Device-Id` / `Client-Id` / `Activation-Version` / `User-Agent: xiaohong-ota/1.0` / 可选 `Serial-Number`、`X-Tenant-Id`。
