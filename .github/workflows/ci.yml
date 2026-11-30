@@ -52,12 +52,40 @@ jobs:
             type=sha
 
       - name: Build (and push only on v* tag)
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
+          # push 与 load 不能同时为 true：tag 走推送，其余 ref 把镜像载入本地供冒烟。
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          load: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # 冒烟：把刚构建的镜像真跑起来，用 tests/e2e/run.sh 验证
+      # healthz / OTA GET+POST / WS 握手，而不是只看 docker build 成功。
+      # 只在本地载入镜像的反（非 tag）ref 上执行；tag 已直接推送。
+      - name: Smoke-test built image
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          cleanup() { docker rm -f xiaozhi-smoke >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name xiaozhi-smoke \
+            -p 8000:8000 -p 8003:8003 \
+            -v "$PWD/config:/app/config:ro" \
+            "${{ steps.build.outputs.imageid }}"
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8003/healthz; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            echo "容器未在 30s 内通过 /healthz" >&2
+            docker logs xiaozhi-smoke >&2 || true
+            exit 1
+          fi
+          tests/e2e/run.sh

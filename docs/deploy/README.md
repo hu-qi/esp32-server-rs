@@ -222,9 +222,10 @@ docker compose logs -f --tail=200 xiaozhi
 
 CI 的 `image` job 规则：
 
-- **Pull Request / main push**：只构建镜像，不推送（防止污染 registry）。
+- **Pull Request / main push**：只构建镜像并**冒烟运行**（起容器 → `tests/e2e/run.sh` 验
+  healthz / OTA GET+POST / WS 握手），不推送（防止污染 registry）。
 - **`v*` tag**（如 `v1.0.0`）：构建并推送 `ghcr.io/hu-qi/esp32-server-rs`，同时打
-  `1.0.0`、`1.0`、`sha-<commit>` 等 tag。
+  `1.0.0`、`1.0`、`sha-<commit>` 等 tag。tag 走推送路径，不再本地载入镜像跑冒烟。
 
 ```bash
 git tag v1.0.0 && git push origin v1.0.0
