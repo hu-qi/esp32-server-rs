@@ -1,0 +1,53 @@
+# AGENTS.md — esp32-server-rs 仓库协作约定
+
+本仓库是 `xiaozhi-esp32-server` 的 Rust 重构 + 小鸿（OpenHarmony/WS63）适配。所有 AI Agent 在本仓库工作前必须读完本文件。
+
+## 1. 不可破坏的契约
+
+设备端固件（ESP32 小智、小鸿 WS63）是**已发布的第三方客户端**，我们无权要求它们改代码。因此：
+
+- **OTA 接口**：路径 `/xiaozhi/ota/`，GET/POST 均可；响应字段见 `xz-protocol/src/ota.rs`。未配置 MQTT 网关时**不得**输出 `mqtt` 键（否则设备按错误网关连接）。
+- **WS 接入**：路径 `/xiaozhi/v1/`；缺 `device-id` 请求头时回文案后断开，不得 500。
+- **server hello 必须回显设备上报的 `audio_params`**，不得强制替换成服务端默认（小鸿是 16k/40ms，ESP32 是 24k/60ms）。
+- **文本消息类型**：`hello|abort|listen|iot|mcp|server|ping`；`listen.state ∈ start|stop|detect`，`mode ∈ auto|manual|realtime`（缺省 auto）。
+- **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop）、`llm`（body.text 为 emoji）。
+- **二进制音频帧**：v1(8字节头) / v2(16字节头，含 timestamp 与 payload_size) / v3(4字节头)，见 `xz-protocol/src/binary.rs`。
+
+改任何一个字段前，先确认 `docs/knowledge/02-xiaozhi-protocol-spec.md` 的依据；无法确认时提 Issue，不要猜。
+
+## 2. 分层规则
+
+| 层 | 允许依赖 | 禁止 |
+|---|---|---|
+| `xz-core` | serde/thiserror/tracing | 网络、tokio、具体 provider |
+| `xz-protocol` | `xz-core` | I/O、连接状态 |
+| `xz-provider` | `xz-core`、reqwest 等 SDK | 依赖 `xz-server` |
+| `xz-server` | 以上全部 + axum/tokio | 把业务规则写进 handler（应下沉到 protocol/provider） |
+
+依赖方向只能自上而下，反向依赖一律在 review 阶段打回。
+
+## 3. 编码约定
+
+- 每个新能力先写测试：协议编解码用 `tests` 覆盖真实报文样例（从上游或设备端代码抄来的 JSON/字节序列）。
+- 错误必须带上下文：用 `xz_core::Error` 的变体，禁止 `unwrap()` 在请求路径上。
+- 不要静默降级：设备兼容性相关的兜底（如缺 header 回退）必须写注释说明依据。
+- `unsafe` 需要注释#{issue} 与不变式。
+
+## 4. 提交与 PR
+
+- 提交信息：`feat(protocol): ...` / `fix(ws): ...` / `docs(knowledge): ...`，正文说明"为什么"。
+- 每个 PR 必须通过 `cargo test` 与 `cargo clippy -- -D warnings`。
+- 涉及协议行为的 PR，PR 描述里附协议验收清单的勾选结果（见 `docs/knowledge/02-...` 末节）。
+
+## 5. 小鸿设备特别约定
+
+- 小鸿只支持 **TLS 1.2**（`ws_tls_protocol.c` 注释明确：tenclass 后台只支持 TLS1.2），部署 WSS 时不要只开 TLS1.3。
+- 小鸿音频：**16000Hz / 单声道 / 40ms / opus**，服务端 ASR 入口按设备 hello 上报值初始化，不要假定 24k。
+- 小鸿 `Client-Id` 要求 **UUID 形式**，由 OTA 派生；服务端校验时不要拒绝非 MAC 形式的 client-id。
+- 小鸿 OTA 请求头：`Device-Id` / `Client-Id` / `Activation-Version` / `User-Agent: xiaohong-ota/1.0` / 可选 `Serial-Number`、`X-Tenant-Id`。
+
+## 6. 禁止事项
+
+- 不得在仓库中提交任何密钥、token、真实 API Key（示例配置留空字符串）。
+- 不得引入与上游行为不一致的"优化"而不更新协议文档与验收清单。
+- 不得删除或跳过既有测试来通过 CI。

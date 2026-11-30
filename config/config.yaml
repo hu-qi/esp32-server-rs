@@ -1,0 +1,55 @@
+# xiaozhi-rs 运行配置（与上游 xiaozhi-server/config.yaml 字段对齐的子集）
+# 说明：上游通过智控台（manager-api）下发配置时可覆盖本文件；此处仅保留单机部署所需字段。
+
+server:
+  ip: 0.0.0.0
+  port: 8000          # WS 端口（上游 server.port）
+  http_port: 8003     # OTA/HTTP 端口（上游 server.http_port）
+  websocket: null     # 下发设备的 WS 地址；null 时按请求 host 自动拼
+  timezone_offset: "+8"
+  auth:
+    enabled: false
+    allowed_devices: []
+  mqtt_gateway: null
+  mqtt_signature_key: null
+
+xiaozhi:
+  type: hello
+  version: 1
+  transport: websocket
+  audio_params:
+    format: opus
+    sample_rate: 24000   # ESP32 默认；小鸿设备会以 hello 上报 16000，服务端须回显设备值
+    channels: 1
+    frame_duration: 60
+
+close_connection_no_voice_time: 120
+
+selected_module:
+  VAD: SileroVAD
+  ASR: FunASR
+  LLM: OpenAICompat
+  TTS: EdgeTTS
+  Memory: nomem
+  Intent: function_call
+
+VAD:
+  SileroVAD:
+    type: silero
+
+ASR:
+  FunASR:
+    type: fun_local
+    model_dir: models/SenseVoiceSmall
+
+LLM:
+  OpenAICompat:
+    type: openai_compat
+    base_url: https://api.openai.com/v1
+    api_key: ""
+    model: gpt-4o-mini
+
+TTS:
+  EdgeTTS:
+    type: edge
+    voice: zh-CN-XiaoxiaoNeural

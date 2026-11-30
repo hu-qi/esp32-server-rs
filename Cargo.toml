@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xz-core",
+    "crates/xz-protocol",
+    "crates/xz-provider",
+    "crates/xz-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/hu-qi/esp32-server-rs"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
