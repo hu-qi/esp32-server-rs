@@ -41,13 +41,24 @@ pub fn websocket_url(headers: &HeaderMap, configured: Option<&str>, port: u16) -
     format!("ws://{host}:{port}/xiaozhi/v1/")
 }
 
+/// 解析配置里的时区偏移。
+///
+/// 上游 `ota_handler.py:224-227` 用 `timestamp`（**毫秒**）与
+/// `timezone_offset`（**分钟**，`配置小时 * 60`）。配置沿用上游 `config.yaml`
+/// 的写法（`"+8"` 表示东八区），因此这里把小时换算成分钟。
+pub fn timezone_offset_minutes(raw: &str) -> i32 {
+    let hours: f64 = raw.trim().parse().unwrap_or(8.0);
+    (hours * 60.0).round() as i32
+}
+
 pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Json<OtaResponse> {
     let _req = request_headers(&headers);
     let cfg = &state.config;
     let resp = OtaResponse {
         server_time: Some(ServerTime {
-            timestamp: chrono::Utc::now().timestamp(),
-            timezone_offset: cfg.server.timezone_offset.parse().unwrap_or(8),
+            // 上游 `int(round(time.time() * 1000))`：毫秒级 Unix 时间戳
+            timestamp: chrono::Utc::now().timestamp_millis(),
+            timezone_offset: timezone_offset_minutes(&cfg.server.timezone_offset),
         }),
         websocket: Some(Websocket {
             url: websocket_url(&headers, cfg.server.websocket.as_deref(), cfg.server.port),
@@ -174,6 +185,31 @@ xiaozhi:
             "配置了 websocket.address 时直接下发"
         );
         assert!(v.get("server_time").is_some());
+    }
+
+    /// 契约 A5：`server_time.timestamp` 是**毫秒**、`timezone_offset` 是**分钟**
+    /// （上游 `ota_handler.py:224-227`：`time()*1000` 与 `时区小时 * 60`）。
+    #[tokio::test]
+    async fn server_time_uses_milliseconds_and_minute_offset() {
+        let state = cfg_without_mqtt();
+        let Json(resp) = handle_ota(State(state), hm(&[("device-id", "aa:bb:cc:dd:ee:ff")])).await;
+        let st = resp.server_time.expect("必须下发 server_time");
+        // 毫秒时间戳在当前年代应落在 1e12..1e13 区间（秒级约 1e9）。
+        assert!(
+            (1_000_000_000_000..10_000_000_000_000).contains(&st.timestamp),
+            "timestamp 必须是毫秒级: {}",
+            st.timestamp
+        );
+        assert_eq!(st.timezone_offset, 480, "东八区必须下发 480 分钟");
+    }
+
+    #[test]
+    fn timezone_offset_is_converted_from_hours_to_minutes() {
+        assert_eq!(timezone_offset_minutes("+8"), 480);
+        assert_eq!(timezone_offset_minutes("8"), 480);
+        assert_eq!(timezone_offset_minutes("-5"), -300);
+        assert_eq!(timezone_offset_minutes("5.5"), 330);
+        assert_eq!(timezone_offset_minutes("garbage"), 480, "非法值回落东八区");
     }
 
     /// 契约 A8（handler 层）：OTA 响应必须下发配置的 `websocket.version`，

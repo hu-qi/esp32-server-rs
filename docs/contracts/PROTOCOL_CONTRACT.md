@@ -20,7 +20,7 @@
 | A2 | **请求头逐字段落位** | `Device-Id`（必带）→ `device_id`；`Client-Id` → `client_id`，缺省回退 `Device-Id`；`Activation-Version`（小鸿固定 `1`）；`User-Agent`（小鸿 `xiaohong-ota/1.0`）；`Accept-Language: zh-CN`；可选 `Serial-Number`、`X-Tenant-Id`、`Firmware-Version`。见 `xz-server/src/ota.rs::request_headers` | `xz_server::ota::tests::parses_full_xiaohong_ota_header_set`、`xz_server::ota::tests::derives_device_headers_like_upstream` |
 | A3 | **`Client-Id` 不按 MAC 形状校验** | 小鸿在小智系后台派生 UUID v4 形状的 `Client-Id`（`ota.c:168-220`）；服务端必须原样接受，不得拒绝、不得被 `Device-Id` 覆盖 | `xz_server::ota::tests::uuid_client_id_is_accepted_verbatim` |
 | A4 | **`websocket.url` 生成规则** | 配置了 `server.websocket`（且不是占位符 `你的…`、非空）时原样下发；否则按请求 `Host` + `server.port` 拼 `ws://{host}:{port}/xiaozhi/v1/` | `xz_server::ota::tests::configured_websocket_wins_unless_placeholder` |
-| A5 | **`server_time` 必须存在** | `{ timestamp: <Unix 秒>, timezone_offset: <整数，默认 +8> }`；设备用于校时 | `xz_protocol::ota::tests::response_never_serializes_mqtt_without_gateway_config` |
+| A5 | **`server_time` 必须存在，且单位固定** | `{ timestamp: <Unix **毫秒**>, timezone_offset: <**分钟**，东八区 = 480> }`（上游 `ota_handler.py:224-227`：`time()*1000`、`时区小时*60`）。配置里 `server.timezone_offset: "+8"` 按小时解析并换算成分钟 | `xz_server::ota::tests::server_time_uses_milliseconds_and_minute_offset`、`xz_server::ota::tests::timezone_offset_is_converted_from_hours_to_minutes` |
 | A6 | **`firmware` 可选的强校验字段** | 存在 `firmware` 时：`version`/`url` 必填；`size` 为**正整数**、`sha256` 为 **64 位十六进制**，否则小鸿整包解析失败（`ota.c:568-602`）。未配置固件时不得输出 `firmware` 键 | `xz_protocol::ota::tests::firmware_check_response_carries_positive_size_and_64_hex_sha256`、`xz_protocol::ota::tests::firmware_upgrade_section_shape` |
 | A7 | **未配置 MQTT 网关时不得出现 `mqtt` 键** | 出现 `mqtt` 会让设备按 MQTT 网关连接而失败。`mqtt` 仅在有网关配置时序列化（`skip_serializing_if = Option::is_none`） | `xz_protocol::ota::tests::empty_response_omits_absent_sections`、`xz_protocol::ota::tests::response_never_serializes_mqtt_without_gateway_config`、`xz_server::ota::tests::handle_ota_omits_mqtt_key_without_gateway`、`xz_server::tests::ota_route_serves_get_and_post_without_mqtt_key` |
 | A8 | **`websocket.version` 下发** | 小鸿固件读取该值并持久化，决定 WS 帧版本（1/2/3，见 §E）。配置项 `xiaozhi.websocket_protocol_version` 默认 1；**handler 总是显式下发**（`Some(默认值)`），因此设备拿到的版本与配置确定一致。模型层仍保留「未设置时省略」的行为，供未来按设备类型选择性下发的实现使用 | `xz_protocol::ota::tests::websocket_version_is_emitted_for_xiaohong`（模型层输出）、`xz_server::ota::tests::handle_ota_emits_configured_websocket_version`（handler 组装路径） |
@@ -125,7 +125,7 @@ cargo fmt --all -- --check
 | `xz-core` | 2 | 音频换算、配置解析 |
 | `xz-protocol` | 25 | OTA 响应模型、文本帧枚举、二进制帧头 |
 | `xz-provider` | 2 | provider 注册表（与协议契约无关，保留） |
-| `xz-server` | 15 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为 |
+| `xz-server` | 17 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为 |
 
 维护者改动任一契约条目时的步骤：
 
