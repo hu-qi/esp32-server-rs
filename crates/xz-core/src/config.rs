@@ -187,6 +187,12 @@ impl ProviderTable {
     pub fn insert(&mut self, name: String, entry: ProviderEntry) {
         self.0.insert(name, entry);
     }
+
+    /// 表中已有的配置名（按字典序）。用于「未知配置名」报错时列出可用值，
+    /// 与上游 `initialize_modules` 只按名取子配置、失败时无提示的行为相反。
+    pub fn names(&self) -> Vec<&str> {
+        self.0.keys().map(String::as_str).collect()
+    }
 }
 
 #[cfg(test)]

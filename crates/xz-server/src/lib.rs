@@ -21,10 +21,28 @@ pub const OTA_PATH: &str = "/xiaozhi/ota/";
 /// WebSocket 接入路径。
 pub const WS_PATH: &str = "/xiaozhi/v1/";
 
-/// 共享状态：目前只有配置，后续加入 provider 实例与连接注册表。
+/// 共享状态：配置 + 启动期构建好的 provider 实例。
+///
+/// `providers` 为 `None` 只出现在单测（路由层测试不关心 provider）；`main` 一律注入，
+/// 因为 provider 构建失败会在启动期直接退出，不会以「空 provider」状态对外服务。
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<xz_core::config::Config>,
+    pub providers: Option<Arc<xz_provider::Providers>>,
+}
+
+impl AppState {
+    pub fn new(config: Arc<xz_core::config::Config>) -> Self {
+        Self {
+            config,
+            providers: None,
+        }
+    }
+
+    pub fn with_providers(mut self, providers: Arc<xz_provider::Providers>) -> Self {
+        self.providers = Some(providers);
+        self
+    }
 }
 
 /// OTA 路由（HTTP 端口）。
@@ -66,9 +84,7 @@ xiaozhi:
 "#,
         )
         .unwrap();
-        AppState {
-            config: Arc::new(config),
-        }
+        AppState::new(Arc::new(config))
     }
 
     /// 契约 A1：路径 /xiaozhi/ota/ 必须同时接受 GET 与 POST，且未配置 MQTT 时响应无 mqtt 键。

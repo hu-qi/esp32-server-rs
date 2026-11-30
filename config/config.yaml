@@ -28,9 +28,11 @@ xiaozhi:
 
 close_connection_no_voice_time: 120
 
+# selected_module 的每个值都必须是同类节下真实存在的配置名；
+# 指向不存在的名字时服务启动即失败（报错会列出可用配置名），不会静默回退默认值。
 selected_module:
   VAD: SileroVAD
-  ASR: FunASR
+  ASR: SherpaOnnx
   LLM: OpenAICompat
   TTS: EdgeTTS
   Memory: nomem
@@ -39,11 +41,19 @@ selected_module:
 VAD:
   SileroVAD:
     type: silero
+    # silero-vad 的 ONNX 模型（纯 Rust tract-onnx 推理），需预先放到该路径
+    model: models/silero_vad.onnx
+    threshold: 0.5
+    sample_rate: 16000
 
 ASR:
-  FunASR:
-    type: fun_local
-    model_dir: models/SenseVoiceSmall
+  SherpaOnnx:
+    type: sherpa_onnx_local
+    # 模型目录（至少含一个 .onnx 与 tokens.txt）；sherpa-onnx 引擎可执行文件按部署环境配置
+    model_dir: models/sense-voice
+    # engine: /usr/local/bin/sherpa-onnx-offline
+    # engine_args: ["--tokens=<模型目录>/tokens.txt", "--sense-voice-model=<模型目录>/model.onnx", "{wav}"]
+    sample_rate: 16000
 
 LLM:
   OpenAICompat:

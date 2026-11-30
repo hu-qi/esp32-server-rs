@@ -38,6 +38,7 @@ curl -H 'device-id: aa:bb:cc:dd:ee:ff' -H 'user-agent: xiaohong-ota/1.0' http://
 - ✅ 协议数据结构：hello/abort/listen/iot/mcp/ping、stt/tts/llm、OTA 响应、v1/v2/v3 音频帧
 - ✅ OTA 接口（header 解析 + WS 地址推导）
 - ✅ WS 会话（device-id 校验、hello 回显、空闲超时）
+- ✅ Provider 体系（注册表 + `selected_module` 选择，首批 VAD silero / ASR sherpa-onnx / LLM openai+ollama / TTS edge），启动期强校验 fail-fast
 - ⏳ 音频链路（VAD/ASR/TTS 串联）——见 `docs/knowledge/` 与 Issue 列表
 - ⏳ MQTT+UDP 网关、MCP 工具链、小鸿真机联调
 
@@ -46,6 +47,7 @@ curl -H 'device-id: aa:bb:cc:dd:ee:ff' -H 'user-agent: xiaohong-ota/1.0' http://
 - [上游服务端架构](docs/knowledge/01-upstream-server-architecture.md)
 - [小智协议规格](docs/knowledge/02-xiaozhi-protocol-spec.md)
 - [小鸿设备接入](docs/knowledge/03-xiaohong-device-integration.md)
+- [Provider 体系与注册表](docs/knowledge/04-provider-system.md)
 
 ## License
 

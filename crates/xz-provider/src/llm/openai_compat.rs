@@ -4,15 +4,65 @@
 //! （它们差异主要在 base_url 与个别字段）。
 
 use async_trait::async_trait;
+use xz_core::config::ProviderEntry;
 use xz_core::{Error, Result};
 
+use crate::config_ext;
 use crate::{Llm, LlmChunk, LlmStream, Message, Role, ToolSpec};
+
+/// OpenAI 官方端点缺省值（上游 `openai` 的 `base_url` 默认值）。
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// ollama 的 OpenAI 兼容端点缺省值（上游 `ollama.py` 用 `http://127.0.0.1:11434/v1`）。
+pub const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
 pub struct OpenAiCompat {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub client: reqwest::Client,
+}
+
+/// `type: openai` / `type: openai_compat` 工厂。
+pub fn build(entry: &ProviderEntry) -> Result<Box<dyn Llm>> {
+    build_with(entry, "openai_compat", OPENAI_BASE_URL)
+}
+
+/// `type: ollama` 工厂：同一个 OpenAI 兼容实现，只换默认 base_url，且 api_key 允许为空。
+pub fn build_ollama(entry: &ProviderEntry) -> Result<Box<dyn Llm>> {
+    build_with(entry, "ollama", OLLAMA_BASE_URL)
+}
+
+fn build_with(
+    entry: &ProviderEntry,
+    provider: &'static str,
+    default_base: &str,
+) -> Result<Box<dyn Llm>> {
+    let base_url = config_ext::str_field(entry, &["base_url", "base-url", "api_base", "url"])
+        .unwrap_or_else(|| default_base.to_string());
+    let model =
+        config_ext::str_field(entry, &["model", "model_name", "model-name"]).ok_or_else(|| {
+            Error::Provider {
+                provider,
+                source: format!("缺少 model（配置名对应的条目需提供 model 字段）: {entry:?}")
+                    .into(),
+            }
+        })?;
+    let api_key =
+        config_ext::str_field(entry, &["api_key", "api-key", "apikey", "key"]).unwrap_or_default();
+
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|e| Error::Provider {
+            provider,
+            source: Box::new(e),
+        })?;
+
+    Ok(Box::new(OpenAiCompat {
+        base_url,
+        api_key,
+        model,
+        client,
+    }))
 }
 
 #[async_trait]
