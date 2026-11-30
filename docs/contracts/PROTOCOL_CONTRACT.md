@@ -120,7 +120,9 @@ cargo fmt --all -- --check
 
 端到端用例不替代上表单测，只增加「真实进程 + 真实端口」的护栏；容器为 `tests/e2e/protocol_smoke.sh`
 （bash/curl 编排 + `crates/xz-server/tests/e2e_ws.rs` 的 WS 断言），CI 由独立 `e2e` job 执行
-`bash tests/e2e/protocol_smoke.sh --with-negative`（正常套件全绿 + 失败演示必须非 0 退出）。
+`bash tests/e2e/protocol_smoke.sh --with-negative`（正常套件全绿 + 失败演示必须非 0 退出，且失败点须落在
+对错误期望值 `99` 的 T1/T1b 断言上）。正常套件的期望版本来自配置 `xiaozhi.websocket_protocol_version`，
+诊断值只存在于 `--negative` 子进程；配置覆盖用「临时文件 + `mv`」而非 `sed -i`，GNU/BSD sed 均可运行。
 
 | 用例 | 覆盖契约 | 说明 |
 |---|---|---|

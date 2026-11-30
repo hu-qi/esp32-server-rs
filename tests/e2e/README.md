@@ -12,11 +12,18 @@ bash tests/e2e/protocol_smoke.sh --negative    # 失败演示：故意断言错�
 bash tests/e2e/protocol_smoke.sh --with-negative  # 正常套件 + 失败演示，两者都符合预期才 exit 0
 ```
 
+`--normal` 是 `--with-negative` 内部调用的正常套件标志：它强制把 `MODE/NEGATIVE/EXPECT_VERSION`
+重置为正常语义，父进程还会用 `env -u` 清掉从外部环境继承的负向变量，保证负向开关不会泄漏进正常套件。
+
 依赖：`bash`、`curl`、`python3`、`cargo`（CI 由 `dtolnay/rust-toolchain` 安装）。
 
 脚本自行完成：拷贝 `config/config.yaml` 到临时目录 → 覆盖 `server.port=18000`、`server.http_port=18003`、
 `close_connection_no_voice_time=2`（**不改仓库配置文件**）→ `cargo build -p xz-server` → 起进程并轮询就绪 →
 跑 OTA/WS 用例 → `trap` 清理进程。端口被占用时直接报错退出，不复用未知进程。
+
+> 配置覆盖用 `sed` 写临时文件再 `mv`，**不使用 `sed -i`**：BSD sed（macOS）的 `-i` 必须紧贴备份后缀
+> （`sed -i '' -E ...`），GNU sed 却接受 `sed -E -i ...`，两者不兼容。写临时文件 + `mv` 在 GNU/BSD 下行为一致。
+> 期望的 `websocket.version` 由临时配置的 `xiaozhi.websocket_protocol_version` 派生（`awk`），不在脚本里硬编码。
 
 ## 用例清单
 
@@ -39,17 +46,25 @@ bash tests/e2e/protocol_smoke.sh --with-negative  # 正常套件 + 失败演示�
 
 ## 失败演示（证明脚本真能红）
 
-`--negative` 会把 T1/T1b 的期望帧版本改成不存在的 `99`，并让 Rust 侧 T5 期望 `transport=mqtt`：
+`--negative` 只在**它自己的进程**里把 T1/T1b 的期望帧版本改成不存在的 `99`，并让 Rust 侧 T5 期望
+`transport=mqtt`；正常套件断言的是配置值（`config/config.yaml` 的 `websocket_protocol_version`，当前为 `1`）：
 
 ```text
+期望 websocket.version = 99（模式: negative）
 FAIL  T1 websocket.version（A8）: 期望 [99] 实际 [1]
 FAIL  T1b POST websocket.version（A8）: 期望 [99] 实际 [1]
 FAIL  T5 未通过（详见 /tmp/e2e-ws.log）
 == 汇总: 通过 15 / 失败 3 ==
 ```
 
-退出码为 `1`。`--with-negative` 只有在「正常套件全绿」且「失败演示非 0 退出」时才返回 `0`，
-CI 用这个模式防止断言被改成永远为真的空壳。
+退出码为 `1`。`--with-negative` 只有在两件事同时成立时才返回 `0`：
+
+1. 正常子进程（`--normal`）全绿，且 T1/T1b 断言的是配置值；
+2. `--negative` 子进程退出码非 0，**并且**其输出里确实出现对错误值 `99` 的断言失败（`T1`/`T1b`
+   两处都要命中），同时不含 `unbound variable`。
+
+这样「脚本能变红」不再靠别的失败（环境错误、变量未初始化）凑数，断言被改成恒真空壳时会判红。
+CI 用这个模式防止断言退化为永远为真。
 
 ## 复现失败
 
@@ -119,3 +134,16 @@ test result: ok. 7 passed; 0 failed
 
 `tests/e2e_ws.rs` 在 `E2E_WS_URL` 未设置时逐用例打印 `SKIP` 并返回，因此既有 `test` job 的
 `cargo test --all` 不会因为缺少外部服务而变红；只有 CI 的 `e2e` job（显式注入 URL）会真正执行断言。
+
+## 附录 D：修复负向泄漏与 BSD sed 后的实跑（Linux aarch64 / GNU sed 4.8 / bash 5.1.8）
+
+```text
+bash tests/e2e/protocol_smoke.sh                 → RC=0，期望 websocket.version = 1（模式: normal），通过 18 / 失败 0
+bash tests/e2e/protocol_smoke.sh --negative      → RC=1，期望 websocket.version = 99（模式: negative），通过 15 / 失败 3
+  FAIL  T1 websocket.version（A8）: 期望 [99] 实际 [1]
+  FAIL  T1b POST websocket.version（A8）: 期望 [99] 实际 [1]
+bash tests/e2e/protocol_smoke.sh --with-negative → RC=0，正常套件全绿 + 失败演示按预期变红
+env NEGATIVE=1 EXPECT_VERSION=99 bash tests/e2e/protocol_smoke.sh --with-negative → RC=0（泄漏注入下正常套件仍断言 1）
+```
+
+工作树 `config/config.yaml` 全程未被修改（覆盖只发生在 `mktemp` 临时目录）。
