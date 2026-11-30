@@ -81,9 +81,8 @@ server {
 
     # 关键：允许 TLS 1.2，并保留纯 RSA 套件
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-SHA;
-    # OpenSSL 3 的默认安全级别会禁用 SHA1-MAC 的套件；小鸿需要 AES128-SHA 时降到 1
-    ssl_conf_command Ciphersuites "";
+    # OpenSSL 3 的默认安全级别会禁用 SHA1-MAC 的套件；小鸿需要 AES128-SHA 时用 @SECLEVEL=1
+    ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:AES128-GCM-SHA256:AES128-SHA256:AES128-SHA:AES256-SHA:@SECLEVEL=1;
     ssl_prefer_server_ciphers on;
 
     location /xiaozhi/v1/ {
@@ -163,7 +162,7 @@ RUST_LOG=info,xz_server=info ./target/release/xiaozhi-rs config/config.yaml
 | 设备收到 502/断连 | 反代开了 buffering 或 WS upgrade 头没配对 | `proxy_buffering off` + `Upgrade`/`Connection` 头 |
 | 能连但 hello 超时 | server hello 超出 10s（设备 500×20ms） | 先确认 `RUST_LOG=info`，再看 `crates/xz-server/src/ws.rs` 的 `hello_handshake_ms` 日志 |
 | 日志里什么都看不到 | 日志级别缺省只输出 error | 用 `RUST_LOG=info,xz_server=info` 启动 |
-| 消息被 Close(1009) 断开 | 单条消息超设备上限（聚合 2048B / 单帧 4096B / 发送 8192B） | 见日志里的 `kind`/`len`/`limit` 字段，缩减下发 payload |
+| 消息被 Close(1009) 断开 | 单条消息超设备上限（未声明 mcp 的聚合 2048B、声明 mcp 的 ESP32 8192B；单帧 4096B；发送 8192B） | 见日志里的 `kind`/`len`/`limit` 字段，缩减下发 payload |
 
 ## 8. 相关代码与测试
 

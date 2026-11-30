@@ -84,6 +84,10 @@ pub fn build_acceptor(cfg: &TlsConfig) -> Result<SslAcceptor, TlsBuildError> {
     // 覆盖为「含静态 RSA」的清单：这是小鸿能握手的前提。
     builder.set_cipher_list(cfg.cipher_list.as_deref().unwrap_or(DEFAULT_CIPHER_LIST))?;
     if cfg.min_version == "1.3" {
+        warn!(
+            "server.tls.min_version=1.3：只支持 TLS1.2 的小鸿设备将无法握手；\
+             需要兼容小鸿时请改为 \"1.2\""
+        );
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     }
     builder.set_certificate_chain_file(cert)?;

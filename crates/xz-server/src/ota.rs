@@ -308,7 +308,7 @@ xiaozhi:
         }
     }
 
-    /// 契约 A6（handler 层）：配置了合法固件时，OTA 响应必须逐字段下发
+    /// 契约 A9（handler 层）：配置了合法固件时，OTA 响应必须逐字段下发
     /// `version/url/size/sha256`，供设备做长度与摘要校验。
     #[tokio::test]
     async fn handle_ota_emits_valid_firmware_section() {
@@ -333,7 +333,7 @@ xiaozhi:
         assert!(v.get("mqtt").is_none());
     }
 
-    /// 契约 A6（handler 层）：非法固件（size=0 / sha256 长度不足 / 缺失）
+    /// 契约 A9（handler 层）：非法固件（size=0 / sha256 长度不足 / 缺失）
     /// **必须整段省略**，不得让设备拿到会导致整包解析失败的 JSON。
     #[tokio::test]
     async fn handle_ota_omits_invalid_firmware_section() {
@@ -377,7 +377,7 @@ xiaozhi:
         }
     }
 
-    /// 契约 A6：未配置 `server.firmware` 时不输出 `firmware` 键（与模型层一致）。
+    /// 契约 A9：未配置 `server.firmware` 时不输出 `firmware` 键（与模型层一致）。
     #[test]
     fn firmware_section_is_none_without_config() {
         assert!(firmware_section(None).is_none());

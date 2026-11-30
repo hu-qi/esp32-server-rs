@@ -32,7 +32,22 @@ pub const MISSING_DEVICE_ID_PROMPT: &str = "端口正常，如需测试连接，
 ///
 /// 小鸿 `ws_tls_client.c:45-55`：WS_TLS 通路的消息聚合缓冲就是 2048B，
 /// 超出即无法解析；`MG_IO_SIZE=4096`（`BUILD.gn:205`）是 mongoose 通路的同义约束。
+/// 这是**未声明 `mcp` 能力设备（含小鸿）**的上限；声明 `mcp` 的 ESP32 见
+/// [`MAX_AGGREGATE_BYTES_MCP`]。
 pub const MAX_AGGREGATE_BYTES: usize = 2048;
+
+/// 声明 `mcp` 能力的设备（ESP32 小智已发布固件）的入站文本上限。
+///
+/// ESP32 `main/mcp_server.cc:348` 的 `kMaxPayloadSize = 8000`，`tools/list`
+/// 结果最大可达 8000B，并经 `main/protocols/protocol.cc:113-117` 包成文本帧上行。
+/// 若沿用小鸿的 2048B 聚合上限，服务端会在收到该请求时回 Close(1009) 并断开，
+/// 使 MCP 工具调用完全不可用。这里放宽到 8192B（≥8000），且**仅对
+/// `features.mcp=true` 的设备生效**；未声明 `mcp` 的设备仍保持 2048B。
+pub const MAX_AGGREGATE_BYTES_MCP: usize = 8192;
+
+/// ESP32 已发布固件 `mcp tools/list` 的实际最大 payload（`mcp_server.cc:348`）。
+/// [`MAX_AGGREGATE_BYTES_MCP`] 必须不小于此值，否则仍会误断合法请求。
+const ESP32_MCP_MAX_PAYLOAD_BYTES: usize = 8000;
 
 /// 单个二进制帧（音频）字节上限。小鸿 `ws_tls_client.c:388-400`。
 pub const MAX_FRAME_BYTES: usize = 4096;
@@ -126,9 +141,30 @@ fn check(kind: LimitKind, len: usize) -> Result<(), LimitViolation> {
     }
 }
 
-/// 入站文本消息（分片聚合后）尺寸检查。
-pub fn check_inbound_text(len: usize) -> Result<(), LimitViolation> {
-    check(LimitKind::TextAggregate, len)
+/// 入站文本消息上限按设备能力分层。
+///
+/// 声明 `mcp` 的 ESP32 放宽到 [`MAX_AGGREGATE_BYTES_MCP`]（覆盖 8000B 的
+/// `tools/list`），其余设备（含小鸿）仍为 [`MAX_AGGREGATE_BYTES`]。
+pub fn inbound_text_limit(features: &Features) -> usize {
+    if features.supports_mcp() {
+        MAX_AGGREGATE_BYTES_MCP
+    } else {
+        MAX_AGGREGATE_BYTES
+    }
+}
+
+/// 入站文本消息（分片聚合后）尺寸检查，按设备 hello 声明的能力选择上限。
+pub fn check_inbound_text(len: usize, features: &Features) -> Result<(), LimitViolation> {
+    let limit = inbound_text_limit(features);
+    if len > limit {
+        Err(LimitViolation {
+            kind: LimitKind::TextAggregate,
+            len,
+            limit,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 /// 入站二进制帧尺寸检查。
@@ -223,6 +259,12 @@ pub async fn handle_ws(
 ) -> impl IntoResponse {
     // 握手耗时从「收到 HTTP 升级请求」算起：设备 10s 内收不到 server hello 就断（§8.1 第 8 条）。
     let connected_at = Instant::now();
+    // 库层兜底上限取设备能力中的最大值（8192B），避免在 hello 之前就把声明 mcp 的
+    // ESP32 的 3KB `tools/list` 拒掉；真正的按设备分层（2048/8192）在 session 内执行，
+    // 超限仍由服务端回带原因的 Close(1009)，而不是让库层静默断开。
+    let ws = ws
+        .max_message_size(MAX_AGGREGATE_BYTES_MCP)
+        .max_frame_size(MAX_AGGREGATE_BYTES_MCP);
     match device_id_from_headers(&headers) {
         Some(id) => ws.on_upgrade(move |socket| session(socket, id, state, connected_at)),
         None => ws.on_upgrade(|mut socket| async move {
@@ -290,7 +332,7 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
         match msg {
             Message::Text(text) => {
                 debug!(device_id = %device_id, len = text.len(), "收到文本帧");
-                if let Err(v) = check_inbound_text(text.len()) {
+                if let Err(v) = check_inbound_text(text.len(), &features) {
                     warn!(
                         device_id = %device_id,
                         kind = v.kind.label(),
@@ -755,12 +797,13 @@ close_connection_no_voice_time: 120
         );
     }
 
-    /// 契约 B4：入站文本消息（分片聚合后）超过 2048B 必须被判为越界，
+    /// 契约 B4：未声明 `mcp` 的设备入站文本消息（分片聚合后）超过 2048B 必须被判为越界，
     /// 且 Close reason 可诊断（带类型、实际长度与上限）。
     #[test]
     fn inbound_text_over_aggregate_limit_is_diagnosable() {
-        assert_eq!(check_inbound_text(MAX_AGGREGATE_BYTES), Ok(()));
-        let v = check_inbound_text(MAX_AGGREGATE_BYTES + 1).unwrap_err();
+        let features = Features::default();
+        assert_eq!(check_inbound_text(MAX_AGGREGATE_BYTES, &features), Ok(()));
+        let v = check_inbound_text(MAX_AGGREGATE_BYTES + 1, &features).unwrap_err();
         assert_eq!(v.kind, LimitKind::TextAggregate);
         assert_eq!((v.len, v.limit), (2049, 2048));
         let reason = v.close_reason();
@@ -773,6 +816,42 @@ close_connection_no_voice_time: 120
             v.to_string(),
             "text_aggregate 超限: 2049 字节 > 2048 字节上限"
         );
+    }
+
+    /// 契约 B4：声明 `mcp` 的 ESP32 设备，3KB 的 `tools/list` 文本帧必须放行，
+    /// 不得被小鸿的 2048B 聚合上限打断（`mcp_server.cc:348` kMaxPayloadSize=8000）。
+    #[test]
+    fn mcp_device_three_kb_tools_list_passes_text_limit() {
+        let features = Features {
+            mcp: true,
+            ..Default::default()
+        };
+        assert_eq!(inbound_text_limit(&features), MAX_AGGREGATE_BYTES_MCP);
+        assert!(
+            MAX_AGGREGATE_BYTES_MCP >= ESP32_MCP_MAX_PAYLOAD_BYTES,
+            "mcp 文本上限必须覆盖 ESP32 的 {ESP32_MCP_MAX_PAYLOAD_BYTES}B"
+        );
+        // 3KB 的 tools/list 请求
+        assert_eq!(check_inbound_text(3 * 1024, &features), Ok(()));
+        // ESP32 声明的最大 payload 同样必须放行
+        assert_eq!(
+            check_inbound_text(ESP32_MCP_MAX_PAYLOAD_BYTES, &features),
+            Ok(())
+        );
+    }
+
+    /// 契约 B4：小鸿未声明 `mcp`，2049B 文本仍判越界，会话据此回 Close(1009)。
+    #[test]
+    fn xiaohong_text_over_aggregate_limit_still_closes_1009() {
+        let ClientMessage::Hello(xh) = serde_json::from_str(XIAOHONG_HELLO).unwrap() else {
+            panic!("小鸿 hello 样本必须可解析");
+        };
+        assert!(!xh.features.supports_mcp());
+        assert_eq!(inbound_text_limit(&xh.features), MAX_AGGREGATE_BYTES);
+        let v = check_inbound_text(MAX_AGGREGATE_BYTES + 1, &xh.features).unwrap_err();
+        assert_eq!(v.kind, LimitKind::TextAggregate);
+        assert_eq!((v.len, v.limit), (2049, 2048));
+        assert_eq!(CLOSE_CODE_MESSAGE_TOO_BIG, 1009);
     }
 
     /// 契约 B4：入站二进制帧超过 4096B 必须被判为越界。
