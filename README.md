@@ -21,10 +21,25 @@
 
 ## 快速开始
 
+启动期会构建四类 provider 并 fail-fast（缺依赖时退出码 2 并打印具体缺失项）。最小准备：
+
 ```bash
-cargo test                      # 全部单元测试
+# 1. silero-vad 模型（必须固定 16k、无 If 控制流；通用 silero_vad.onnx 会被拒绝）
+mkdir -p models
+curl -L -o models/silero_vad_16k_op15.onnx \
+  https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad_16k_op15.onnx
+
+# 2. ASR 模型目录（启动期校验目录内至少一个 .onnx；本地引擎可后续再配）
+#    准备方式见 docs/knowledge/04-provider-system.md（默认 models/sense-voice/）
+
+# 3. Edge TTS 的 TrustedClientToken（源码不内置，必须由部署方注入）
+export XZ_EDGE_TTS_TRUSTED_CLIENT_TOKEN='<部署注入值>'
+
+cargo test                      # 全部单元测试（不触网）
 cargo run -- config/config.yaml # 启动（WS:8000 / HTTP:8003）
 ```
+
+TTS 真正合成时还需要本机 `ffmpeg`（可用配置项 `ffmpeg` 指定路径）。
 
 冒烟验证：
 
