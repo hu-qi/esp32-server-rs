@@ -231,6 +231,7 @@ TTS:
   EdgeTTS:
     type: edge
     voice: zh-CN-XiaoxiaoNeural
+    trusted_client_token: test-token
 "#,
             silero = silero.display(),
             model_dir = model_dir.display(),

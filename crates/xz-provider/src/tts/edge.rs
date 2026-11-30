@@ -29,8 +29,11 @@ use crate::Tts;
 
 const PROVIDER: &str = "edge";
 
-/// 上游 edge-tts 内置的 TrustedClientToken（公开常量，不是密钥）。
-pub const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+/// 注入 TrustedClientToken 的环境变量名。
+///
+/// 上游 edge-tts 把该值作为源码常量发布；本仓库不内置默认值，改由部署方通过
+/// 配置键或本环境变量注入，避免源码/镜像里出现高熵字面量（GitGuardian 会命中）。
+pub const TRUSTED_TOKEN_ENV: &str = "XZ_EDGE_TTS_TRUSTED_CLIENT_TOKEN";
 /// 默认 WSS 端点（不含 query）。
 pub const DEFAULT_ENDPOINT: &str =
     "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1";
@@ -83,13 +86,33 @@ pub fn from_entry(entry: &ProviderEntry) -> Result<EdgeTts> {
         });
     }
 
+    // 取值顺序：配置键 → 环境变量；两者都缺失时构造期失败（不内置兜底值，
+    // 否则又回到硬编码）。错误只提示键名/env 名，不输出任何注入值。
+    let trusted_token = config_ext::str_field(
+        entry,
+        &["trusted_client_token", "trusted-client-token", "token"],
+    )
+    .or_else(|| {
+        std::env::var(TRUSTED_TOKEN_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+    .ok_or_else(|| Error::Provider {
+        provider: PROVIDER,
+        source: format!(
+            "缺少 trusted_client_token 配置：请设置配置键 trusted_client_token（或 trusted-client-token / token）或环境变量 {TRUSTED_TOKEN_ENV}"
+        )
+        .into(),
+    })?;
+
     Ok(EdgeTts {
         voice,
         sample_rate,
         ffmpeg,
         timeout,
         endpoint,
-        trusted_token: TRUSTED_CLIENT_TOKEN.to_string(),
+        trusted_token,
     })
 }
 
@@ -111,12 +134,9 @@ impl Tts for EdgeTts {
 impl EdgeTts {
     /// 一次 WSS 会话，返回服务端合成的 mp3 字节。
     async fn fetch_mp3(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
-        let url = format!(
-            "{}?TrustedClientToken={}&Sec-MS-GEC={}&Sec-MS-GEC-Version=1-130.0.2849.68",
-            self.endpoint,
-            self.trusted_token,
-            sec_ms_gec(system_unix_ns())
-        );
+        // query 的 TrustedClientToken 与 Sec-MS-GEC 签名都取 self.trusted_token，
+        // 由 build_url 一次性生成，避免两处取值漂移。
+        let url = build_url(&self.endpoint, &self.trusted_token, system_unix_ns());
 
         let (mut socket, _resp) =
             tokio::time::timeout(self.timeout, tokio_tungstenite::connect_async(&url))
@@ -219,15 +239,25 @@ fn ssml(text: &str, voice: &str) -> String {
     )
 }
 
+/// 拼接 WSS URL：`TrustedClientToken` 与 `Sec-MS-GEC` 必须使用同一个 token。
+fn build_url(endpoint: &str, token: &str, unix_ns: i64) -> String {
+    format!(
+        "{}?TrustedClientToken={}&Sec-MS-GEC={}&Sec-MS-GEC-Version=1-130.0.2849.68",
+        endpoint,
+        token,
+        sec_ms_gec(unix_ns, token)
+    )
+}
+
 /// `Sec-MS-GEC`：Windows FILETIME（100ns，自 1601）+ 5 分钟取整后与 token 一起 SHA-256，取大写十六进制。
-fn sec_ms_gec(unix_ns: i64) -> String {
+fn sec_ms_gec(unix_ns: i64, token: &str) -> String {
     // FILETIME 起点 1601-01-01 与 Unix epoch 相差 11644473600 秒。
     let ticks = (unix_ns / 100) + 116_444_736_000_000_000;
     let ticks = ticks - (ticks % GEC_WINDOW_NS);
     let mut hasher = Sha256::new();
     let mut payload = String::new();
     // 不使用 format! 拼接是为了让 clippy 的 write_with_newline 等规则保持安静。
-    let _ = write!(payload, "{ticks}{TRUSTED_CLIENT_TOKEN}");
+    let _ = write!(payload, "{ticks}{token}");
     hasher.update(payload.as_bytes());
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
@@ -317,6 +347,8 @@ fn err(msg: impl Into<String>) -> Error {
 mod tests {
     use super::*;
 
+    const TEST_TOKEN: &str = "test-trusted-client-token";
+
     fn entry(extra: serde_json::Value) -> ProviderEntry {
         ProviderEntry {
             r#type: "edge".into(),
@@ -324,17 +356,87 @@ mod tests {
         }
     }
 
+    /// 带合法 token 的条目；token 相关用例显式构造，其余用例统一走这里。
+    fn entry_with_token(extra: serde_json::Value) -> ProviderEntry {
+        let mut map = extra.as_object().cloned().unwrap_or_default();
+        map.insert(
+            "trusted_client_token".into(),
+            serde_json::Value::String(TEST_TOKEN.into()),
+        );
+        ProviderEntry {
+            r#type: "edge".into(),
+            extra: map,
+        }
+    }
+
+    /// 环境变量是进程级的，涉及 env 的用例必须串行，避免互相污染。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn token_from_config_is_used() {
+        let tts = from_entry(&entry_with_token(serde_json::json!({}))).unwrap();
+        assert_eq!(tts.trusted_token, TEST_TOKEN);
+    }
+
+    #[test]
+    fn token_falls_back_to_env() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(TRUSTED_TOKEN_ENV, "env-token");
+        let tts = from_entry(&entry(serde_json::json!({}))).unwrap();
+        std::env::remove_var(TRUSTED_TOKEN_ENV);
+        assert_eq!(tts.trusted_token, "env-token");
+    }
+
+    #[test]
+    fn missing_token_is_rejected_without_echo() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(TRUSTED_TOKEN_ENV);
+        let err = build(&entry(serde_json::json!({})))
+            .err()
+            .expect("缺少 token 必须构造失败");
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Provider { .. }), "{err:?}");
+        assert!(msg.contains("trusted_client_token"), "{msg}");
+        assert!(msg.contains(TRUSTED_TOKEN_ENV), "{msg}");
+        assert!(
+            !msg.contains("TrustedClientToken="),
+            "不得回显任何注入值: {msg}"
+        );
+    }
+
+    #[test]
+    fn signature_uses_same_token_as_request() {
+        let ns = 1_796_000_000_000_000_000i64;
+        let url = build_url("wss://example.test/v1", TEST_TOKEN, ns);
+        assert!(
+            url.contains(&format!("TrustedClientToken={TEST_TOKEN}&")),
+            "{url}"
+        );
+        assert!(
+            url.contains(&format!("Sec-MS-GEC={}&", sec_ms_gec(ns, TEST_TOKEN))),
+            "签名必须使用同一 token: {url}"
+        );
+    }
+
+    #[test]
+    fn sec_ms_gec_depends_on_token() {
+        let ns = 1_796_000_000_000_000_000i64;
+        assert_ne!(sec_ms_gec(ns, "token-a"), sec_ms_gec(ns, "token-b"));
+    }
+
     #[test]
     fn default_voice_and_sample_rate() {
-        let tts = from_entry(&entry(serde_json::json!({}))).unwrap();
+        let tts = from_entry(&entry_with_token(serde_json::json!({}))).unwrap();
         assert_eq!(tts.voice, DEFAULT_VOICE);
         assert_eq!(tts.sample_rate, 24_000);
-        assert_eq!(tts.trusted_token, TRUSTED_CLIENT_TOKEN);
     }
 
     #[test]
     fn voice_override_is_honored() {
-        let tts = from_entry(&entry(serde_json::json!({"voice": "zh-CN-YunxiNeural"}))).unwrap();
+        let tts = from_entry(&entry_with_token(
+            serde_json::json!({"voice": "zh-CN-YunxiNeural"}),
+        ))
+        .unwrap();
         assert_eq!(tts.voice, "zh-CN-YunxiNeural");
     }
 
@@ -367,19 +469,19 @@ mod tests {
     fn sec_ms_gec_is_stable_within_window_and_uppercase_hex() {
         // 2026-11-30T00:00:00Z 附近的纳秒时间戳。
         let base = 1_796_000_000_000_000_000i64;
-        let a = sec_ms_gec(base);
-        let b = sec_ms_gec(base + 1_000_000_000); // 同 5 分钟窗口
+        let a = sec_ms_gec(base, TEST_TOKEN);
+        let b = sec_ms_gec(base + 1_000_000_000, TEST_TOKEN); // 同 5 分钟窗口
         assert_eq!(a, b, "同一 5 分钟窗口内签名必须相同");
         assert_eq!(a.len(), 64, "SHA-256 十六进制长度");
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(a.to_uppercase(), a, "edge 要求大写十六进制");
-        let c = sec_ms_gec(base + GEC_WINDOW_NS * 100); // 跨到下一个 5 分钟窗口
+        let c = sec_ms_gec(base + GEC_WINDOW_NS * 100, TEST_TOKEN); // 跨到下一个 5 分钟窗口
         assert_ne!(a, c, "跨窗口后签名必须变化");
     }
 
     #[tokio::test]
     async fn empty_text_errors_instead_of_empty_audio() {
-        let mut tts = build(&entry(serde_json::json!({}))).unwrap();
+        let mut tts = build(&entry_with_token(serde_json::json!({}))).unwrap();
         let err = tts
             .synthesize("   ", None)
             .await

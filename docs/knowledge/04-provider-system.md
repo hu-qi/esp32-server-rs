@@ -70,8 +70,14 @@ ASR:
 ### TTS edge
 
 - WSS 端点 `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1`，
-  query 携带 `Sec-MS-GEC`：Windows FILETIME（100ns）+ 5 分钟取整后与内置 TrustedClientToken
+  query 携带 `Sec-MS-GEC`：Windows FILETIME（100ns）+ 5 分钟取整后与注入的 TrustedClientToken
   做 SHA-256，取大写十六进制。
+- TrustedClientToken 由部署方注入：配置键 `trusted_client_token`（兼容
+  `trusted-client-token` / `token`）优先，其次环境变量
+  `XZ_EDGE_TTS_TRUSTED_CLIENT_TOKEN`；两者都缺失时构造期返回 `Error::Provider`，
+  错误只含键名/env 名，不回显取值。源码不内置该常量。
+- WSS query 的 `TrustedClientToken` 与 `Sec-MS-GEC` 签名由 `build_url` 用同一个
+  token 生成，保证同源（单测 `signature_uses_same_token_as_request`）。
 - 先发 `speech.config`（mp3/24kHz），再发 SSML（文本做 XML 转义），收 `Path:audio` 二进制帧，
   直到 `Path:turn.end`。
 - 用本地 `ffmpeg` 把 mp3 转 Ogg/Opus，再按 Ogg lacing 表拆成一包一帧
@@ -102,7 +108,7 @@ LLM:
   LocalOllama: {type: ollama, model: qwen2.5:0.5b}
 
 TTS:
-  EdgeTTS: {type: edge, voice: zh-CN-XiaoxiaoNeural, sample_rate: 24000}
+  EdgeTTS: {type: edge, voice: zh-CN-XiaoxiaoNeural, sample_rate: 24000, trusted_client_token: "<部署注入，勿提交真实值>"}
 ```
 
 ## 测试策略（离线）

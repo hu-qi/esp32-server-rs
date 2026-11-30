@@ -66,3 +66,7 @@ TTS:
   EdgeTTS:
     type: edge
     voice: zh-CN-XiaoxiaoNeural
+    # edge 的 TrustedClientToken 不在源码内置，必须由部署方注入：
+    # 配置键 trusted_client_token，或环境变量 XZ_EDGE_TTS_TRUSTED_CLIENT_TOKEN。
+    # 两者都缺失时启动期报错并给出键名/env 名（示例留空，不提交真实值）。
+    trusted_client_token: ""
