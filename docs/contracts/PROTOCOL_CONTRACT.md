@@ -106,6 +106,21 @@
 
 ---
 
+## G. 语音会话链路（VAD → ASR → LLM → TTS）
+
+状态机与会话编排实现于 `xz-server/src/session.rs`（对应上游 `core/connection.py`）。
+provider 能力边界在 `xz-provider`，协议编解码复用 `xz-protocol`。
+
+| ID | 契约 | 冻结内容 | 测试函数 |
+|---|---|---|---|
+| G1 | **状态机** | `Idle → Listening → Thinking → Speaking → Idle`；`listen start` 进 Listening，VAD 句尾进 Thinking，首个下行音频进 Speaking，`tts stop` 后回 Idle | `xz_server::session::tests::state_machine_follows_idle_listening_thinking_speaking` |
+| G2 | **abort 语义** | `abort` 从任意状态立即回 Idle；自增代次后，旧代次的所有下行（文本与二进制）都被丢弃 | `xz_server::session::tests::abort_forces_idle_from_any_state`、`xz_server::session::tests::abort_prevents_further_binary_downlink`、`xz_server::session::tests::abort_mid_turn_stops_before_audio` |
+| G3 | **上行帧解析** | 用 OTA 协商的 `websocket.version` 调 `AudioFrame::parse`，不得按首字节嗅探；仅 `type=audio(0)` 进入 VAD/ASR | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`（v2 用例） |
+| G4 | **下行音频帧** | 按协商版本编码：v1 裸 opus / v2 `encode_v2`（16B 头、单调 timestamp）/ v3 `encode_v3`；集成用例逐帧断言 v2 头合法，时间戳按 hello 的 `frame_duration` 递增 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::downlink_timestamps_follow_device_frame_duration` |
+| G5 | **下行文本顺序** | 先 `stt{text}`，再 `tts start`，每句 `tts sentence_start` → 音频帧 → `tts sentence_end`，末帧后保留 ≥200ms 尾窗再发 `tts stop` | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::default_tail_window_is_at_least_200ms` |
+| G6 | **provider 选择** | `selected_module.{VAD,ASR,LLM,TTS}` 缺失或配置名不存在时返回 `Error::Config` 并指明层与名称，不静默降级 | `xz_provider::factory::tests::missing_selected_module_reports_layer_and_name`、`xz_provider::factory::tests::unknown_provider_name_reports_missing_config_section`、`xz_provider::factory::tests::builds_all_fixture_providers` |
+| G7 | **WAV/Opus 最小链路** | 1 个 16kHz/16bit/单声道 WAV 样本可驱动「帧进 → VAD 切句 → ASR 文本 → LLM 分片 → TTS 音频帧」；当前 VAD/ASR/TTS 为 fixture，真实实现另立 Provider Issue | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
+
 ## 验证方式（CI 门禁）
 
 ```bash
@@ -124,8 +139,8 @@ cargo fmt --all -- --check
 |---|---|---|
 | `xz-core` | 2 | 音频换算、配置解析 |
 | `xz-protocol` | 25 | OTA 响应模型、文本帧枚举、二进制帧头 |
-| `xz-provider` | 2 | provider 注册表（与协议契约无关，保留） |
-| `xz-server` | 17 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为 |
+| `xz-provider` | 9 | provider 注册表、codec、fixture、selected_module 选择 |
+| `xz-server` | 24 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为、语音会话状态机/音频链路 |
 
 维护者改动任一契约条目时的步骤：
 

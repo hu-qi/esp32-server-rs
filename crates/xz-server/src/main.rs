@@ -19,6 +19,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&cfg_path)?;
     let config: Config = serde_yaml::from_str(&raw)?;
 
+    // 启动即校验 selected_module：缺失或未知 provider 时明确报错退出，而不是等设备连上才失败。
+    xz_provider::build_session_providers(&config)?;
+
     let port = config.server.port;
     let http_port = config.server.http_port;
     info!(port, http_port, config = %cfg_path, "xiaozhi-rs starting");
