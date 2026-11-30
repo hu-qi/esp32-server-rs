@@ -16,3 +16,31 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+
+  # 端到端黑盒门禁（Issue #7）：独立 job，失败即红，与 test job 并行。
+  # --with-negative = 正常套件必须全绿 + 失败演示必须非 0 退出，防止断言被改空。
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-e2e-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-
+      - run: cargo fetch
+      - name: Protocol e2e smoke (positive + negative demo)
+        run: bash tests/e2e/protocol_smoke.sh --with-negative
+      - name: Upload e2e logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: /tmp/e2e-*.log
+          if-no-files-found: ignore

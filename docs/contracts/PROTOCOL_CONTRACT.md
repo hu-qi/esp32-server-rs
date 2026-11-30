@@ -116,6 +116,27 @@ cargo fmt --all -- --check
 
 本文件所有条目均须能追溯到上表测试函数；新增契约时同步新增测试并在 PR 描述附 `cargo test` 摘要。
 
+### e2e 黑盒回归（Issue #7）
+
+端到端用例不替代上表单测，只增加「真实进程 + 真实端口」的护栏；容器为 `tests/e2e/protocol_smoke.sh`
+（bash/curl 编排 + `crates/xz-server/tests/e2e_ws.rs` 的 WS 断言），CI 由独立 `e2e` job 执行
+`bash tests/e2e/protocol_smoke.sh --with-negative`（正常套件全绿 + 失败演示必须非 0 退出）。
+
+| 用例 | 覆盖契约 | 说明 |
+|---|---|---|
+| T1 / T1b | A1、A4、A5、A6、A7、A8 | 小鸿全头 OTA（GET/POST）响应断言 |
+| T2 | 记录型 | 缺 `Device-Id` 实测，只记录 |
+| T3 | 记录型 | 缺 `Activation-Version` 实测，只记录（A2 头解析仍由单测覆盖） |
+| T4 | B2 | 缺 `device-id` 回固定文案后关闭 |
+| T5 | C1、C2、C4 | 小鸿 hello → server hello / 回显 / UUIDv4 |
+| T6 | C2 | ESP32 24k/60 回显 |
+| T7 | C3 | 缺省回落配置 |
+| T8 | D2、D3 | `listen/start`、`abort` 无下行且连接保持 |
+| T9 | 记录型 | 未注册随机 `device-id` 实测握手 |
+| T10 | 空闲超时 | `close_connection_no_voice_time=2` 下收到 `Close` |
+
+> e2e 是**模拟报文**，不是设备验证；设备兼容结论见 `docs/qa/device-matrix.md`。
+
 ---
 
 ## 附录 A 测试索引
