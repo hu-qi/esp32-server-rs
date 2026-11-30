@@ -36,7 +36,7 @@
 | ID | 契约 | 冻结内容 / 依据 | 测试函数 |
 |---|---|---|---|
 | B1 | **路径** `/xiaozhi/v1/` | 路由常量 `xz_server::WS_PATH`；非 WS 的普通 HTTP 请求不得 404/500 | `xz_server::tests::ws_route_exists_and_rejects_plain_http_gracefully` |
-| B2 | **缺 `device-id` 的行为：回固定文案后关闭，不得 500** | 文案 `端口正常，如需测试连接，请携带 device-id`（常量 `ws::MISSING_DEVICE_ID_PROMPT`），随后 `Close`。缺头时 `device_id_from_headers` 返回 `None` | `xz_server::ws::tests::missing_device_id_yields_none_and_fixed_prompt` |
+| B2 | **缺 `device-id` 的行为：回固定文案后关闭，不得 500** | 文案 `端口正常，如需测试连接，请启动digital-human测试`（逐字对齐上游 `core/websocket_server.py:99-102`，常量 `ws::MISSING_DEVICE_ID_PROMPT`），随后 `Close`。缺头时 `device_id_from_headers` 返回 `None` | `xz_server::ws::tests::missing_device_id_yields_none_and_fixed_prompt` |
 | B3 | **`device-id` 优先，`x-device-id` 兼容回退** | 两个头都存在时以 `device-id` 为准 | `xz_server::ws::tests::device_id_prefers_device_id_header_and_falls_back` |
 
 ---
@@ -50,7 +50,7 @@
 | C1 | **上行 hello 结构** | `{"type":"hello","version":N,"features":{...},"transport":"websocket","audio_params":{format,sample_rate,channels,frame_duration}}`；小鸿 `features` 只声明 `text_delta`/`text_sentence`，不含 `mcp`/`aec` | `xz_protocol::json::tests::parses_device_hello_as_sent_by_xiaohong` |
 | C2 | **server hello 必须回显设备上报的 `audio_params`** | 不得强制替换成服务端默认：小鸿 16000Hz/1ch/opus/40ms，ESP32 常见 24000Hz/60ms；测试用与服务端配置（16000/40）不同的 24000/60 验证「回显而非默认」 | `xz_server::ws::tests::hello_echoes_device_audio_params`、`xz_server::ws::tests::hello_echoes_esp32_24k_params_not_server_default` |
 | C3 | **设备未上报 `audio_params` 时才回落到服务端配置** | 仅 `None` 时使用 `config.xiaozhi.audio_params`；这是唯一的兜底路径 | `xz_server::ws::tests::hello_without_audio_params_falls_back_to_config` |
-| C4 | **server hello 必须携带非空 `session_id`** | 设备后续 `listen/start|stop`、`abort` 都带它（`protocol.h:130`）；`type=hello`、`transport=websocket` | `xz_server::ws::tests::server_hello_contains_session_id_and_transport` |
+| C4 | **server hello 必须携带 `session_id`，形状为 RFC 4122 UUID v4** | 上游用 `uuid4()`（`core/connection.py:242-243`）；小鸿对 UUID 形状有硬要求。设备后续 `listen/start|stop`、`abort` 都带它（`protocol.h:130`）；`type=hello`、`transport=websocket` | `xz_server::ws::tests::server_hello_contains_session_id_and_transport` |
 | C5 | **server hello 在设备 10s 超时内返回** | 服务端为纯内存构造、无阻塞 I/O，收到 hello 即同步生成应答（`handle_client_message` 不等待网络）。10s 上限由设备端 `500×20ms` 强制，服务端侧不引入额外等待 | `xz_server::ws::tests::server_hello_contains_session_id_and_transport`（覆盖应答即时生成） |
 | C6 | **音频参数换算** | 每帧采样点数 = `sample_rate × frame_duration / 1000`（16k/40ms → 640，24k/60ms → 1440） | `xz_core::audio::tests::samples_per_frame_matches_frame_duration` |
 
