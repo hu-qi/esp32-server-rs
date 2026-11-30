@@ -14,7 +14,7 @@
 - **server hello 必须回显设备上报的 `audio_params`**，不得强制替换成服务端默认（小鸿是 16k/40ms，ESP32 是 24k/60ms）。
 - **文本消息类型**：`hello|abort|listen|iot|mcp|server|ping`；`listen.state ∈ start|stop|detect`，`mode ∈ auto|manual|realtime`（缺省 auto）。
 - **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop）、`llm`（body.text 为 emoji）。
-- **二进制音频帧**：v1(8字节头) / v2(16字节头，含 timestamp 与 payload_size) / v3(4字节头)，见 `xz-protocol/src/binary.rs`。
+- **二进制音频帧**：版本由 OTA 响应的 `websocket.version` 下发（1=裸 opus 无头；2=16B 头，`u16 version|u16 type|u32 reserved|u32 timestamp|u32 payload_size`；3=4B 头，`u8 type|u8 reserved|u16 payload_size`），设备按该值收发。**不得**按数据包首字节猜版本——v1 无头，猜不出。详见 `xz-protocol/src/binary.rs` 与设备端 `protocols/protocol.h`。
 
 改任何一个字段前，先确认 `docs/knowledge/02-xiaozhi-protocol-spec.md` 的依据；无法确认时提 Issue，不要猜。
 

@@ -107,9 +107,13 @@ pub enum ServerMessage {
     Unknown,
 }
 
+/// 下行 server hello。
+///
+/// `type` 由 [`ServerMessage`] 的 `#[serde(tag = "type")]` 输出，结构体**不得**再带
+/// `type` 字段——否则序列化会产出重复键（`{"type":"hello","type":"hello",...}`），
+/// 设备端 cJSON 取最后值虽能容忍，但属于无效 JSON 语义。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ServerHello {
-    pub r#type: HelloType,
     #[serde(default)]
     pub version: u8,
     #[serde(default)]
@@ -118,12 +122,6 @@ pub struct ServerHello {
     pub session_id: String,
     #[serde(default)]
     pub audio_params: Option<AudioParams>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum HelloType {
-    Hello,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -309,5 +307,30 @@ mod tests {
         assert_eq!(m, ClientMessage::Unknown);
         let m: ServerMessage = serde_json::from_str(r#"{"type":"server"}"#).unwrap();
         assert_eq!(m, ServerMessage::Unknown);
+    }
+    #[test]
+    fn server_hello_serializes_type_exactly_once() {
+        // 回归：结构体自带 type 字段时，enum tag 与字段重复输出
+        // → {"type":"hello","type":"hello",...}，设备端 cJSON 取最后值虽能容忍，但语义无效。
+        let hello = ServerMessage::Hello(ServerHello {
+            version: 1,
+            transport: "websocket".into(),
+            session_id: "sess-1".into(),
+            audio_params: Some(AudioParams {
+                sample_rate: 16000,
+                channels: 1,
+                frame_duration: 40,
+                format: "opus".into(),
+            }),
+        });
+        let json = serde_json::to_string(&hello).unwrap();
+        assert_eq!(
+            json.matches("\"type\"").count(),
+            1,
+            "server hello 只允许一个 type 键: {json}"
+        );
+        // 也必须能按同一结构反序列化（设备侧回放用例）
+        let back: ServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, hello);
     }
 }

@@ -105,7 +105,6 @@ async fn handle_client_message(msg: &ClientMessage, state: &AppState) -> Option<
                 .clone()
                 .unwrap_or_else(|| state.config.xiaozhi.audio_params.clone());
             Some(ServerMessage::Hello(xz_protocol::json::ServerHello {
-                r#type: xz_protocol::json::HelloType::Hello,
                 version: state.config.xiaozhi.version,
                 transport: state.config.xiaozhi.transport.clone(),
                 session_id: uuid_like(),

@@ -166,4 +166,35 @@ mod tests {
         let v = serde_json::to_value(&with).unwrap();
         assert_eq!(v["mqtt"]["client_id"], "gid@@@mac@@@mac");
     }
+    #[test]
+    fn websocket_version_is_emitted_for_xiaohong() {
+        // 小鸿固件按 websocket.version 选帧格式；下发后必须原样出现在 JSON 中。
+        let r = OtaResponse {
+            websocket: Some(Websocket {
+                url: "wss://x/xiaozhi/v1/".into(),
+                version: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["websocket"]["version"], 2);
+    }
+
+    #[test]
+    fn websocket_version_is_omitted_when_unset() {
+        // 不配置时省略该键，保持与上游 ota_handler.py 字节级一致。
+        let r = OtaResponse {
+            websocket: Some(Websocket {
+                url: "wss://x/xiaozhi/v1/".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert!(
+            v["websocket"].get("version").is_none(),
+            "未配置时不得输出 version 键"
+        );
+    }
 }

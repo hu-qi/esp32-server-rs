@@ -51,6 +51,7 @@ pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Js
         }),
         websocket: Some(Websocket {
             url: websocket_url(&headers, cfg.server.websocket.as_deref(), cfg.server.port),
+            version: Some(cfg.xiaozhi.websocket_protocol_version),
             ..Default::default()
         }),
         ..Default::default()

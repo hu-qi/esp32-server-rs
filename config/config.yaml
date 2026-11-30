@@ -17,6 +17,9 @@ xiaozhi:
   type: hello
   version: 1
   transport: websocket
+  # 下行二进制帧版本：1=裸 opus（缺省，兼容 ESP32 与小鸿默认）/ 2=16B 头 / 3=4B 头。
+  # 该值经 OTA 响应的 websocket.version 下发给小鸿设备；ESP32 客户端忽略此字段。
+  websocket_protocol_version: 1
   audio_params:
     format: opus
     sample_rate: 24000   # ESP32 默认；小鸿设备会以 hello 上报 16000，服务端须回显设备值
