@@ -175,4 +175,28 @@ xiaozhi:
         );
         assert!(v.get("server_time").is_some());
     }
+
+    /// 契约 A8（handler 层）：OTA 响应必须下发配置的 `websocket.version`，
+    /// 小鸿固件据此选择二进制帧版本；缺省配置时为 1（裸 opus）。
+    #[tokio::test]
+    async fn handle_ota_emits_configured_websocket_version() {
+        let state = cfg_without_mqtt();
+        let v = serde_json::to_value(
+            &handle_ota(
+                State(state.clone()),
+                hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+            )
+            .await
+            .0,
+        )
+        .unwrap();
+        assert_eq!(
+            v["websocket"]["version"], state.config.xiaozhi.websocket_protocol_version,
+            "handler 必须下发配置帧版本: {v}"
+        );
+        assert_eq!(
+            v["websocket"]["version"], 1,
+            "缺省配置必须是 v1 裸 opus: {v}"
+        );
+    }
 }

@@ -23,7 +23,7 @@
 | A5 | **`server_time` 必须存在** | `{ timestamp: <Unix 秒>, timezone_offset: <整数，默认 +8> }`；设备用于校时 | `xz_protocol::ota::tests::response_never_serializes_mqtt_without_gateway_config` |
 | A6 | **`firmware` 可选的强校验字段** | 存在 `firmware` 时：`version`/`url` 必填；`size` 为**正整数**、`sha256` 为 **64 位十六进制**，否则小鸿整包解析失败（`ota.c:568-602`）。未配置固件时不得输出 `firmware` 键 | `xz_protocol::ota::tests::firmware_check_response_carries_positive_size_and_64_hex_sha256`、`xz_protocol::ota::tests::firmware_upgrade_section_shape` |
 | A7 | **未配置 MQTT 网关时不得出现 `mqtt` 键** | 出现 `mqtt` 会让设备按 MQTT 网关连接而失败。`mqtt` 仅在有网关配置时序列化（`skip_serializing_if = Option::is_none`） | `xz_protocol::ota::tests::empty_response_omits_absent_sections`、`xz_protocol::ota::tests::response_never_serializes_mqtt_without_gateway_config`、`xz_server::ota::tests::handle_ota_omits_mqtt_key_without_gateway`、`xz_server::tests::ota_route_serves_get_and_post_without_mqtt_key` |
-| A8 | **`websocket.version` 下发** | 小鸿固件读取该值并持久化，决定 WS 帧版本（1/2/3，见 §E）；未配置时省略该键，设备回落 v1。配置项 `xiaozhi.websocket_protocol_version`，默认 1 | `xz_protocol::ota::tests::websocket_version_is_emitted_for_xiaohong`、`xz_protocol::ota::tests::websocket_version_is_omitted_when_unset` |
+| A8 | **`websocket.version` 下发** | 小鸿固件读取该值并持久化，决定 WS 帧版本（1/2/3，见 §E）。配置项 `xiaozhi.websocket_protocol_version` 默认 1；**handler 总是显式下发**（`Some(默认值)`），因此设备拿到的版本与配置确定一致。模型层仍保留「未设置时省略」的行为，供未来按设备类型选择性下发的实现使用 | `xz_protocol::ota::tests::websocket_version_is_emitted_for_xiaohong`（模型层输出）、`xz_server::ota::tests::handle_ota_emits_configured_websocket_version`（handler 组装路径） |
 
 > 说明：`firmware.size/sha256` 为可选项，仅在构造了 `Firmware` 且赋值时序列化；当前 handler 不下发固件，因此运行时输出不变。
 
@@ -88,10 +88,10 @@
 | ID | 契约 | 冻结内容（大端） | 测试函数 |
 |---|---|---|---|
 | E1 | **v1 = 裸 opus，无帧头** | version 1 时整个 WS 二进制消息就是 opus 负载；**不得剥离任何字节**。设备缺省版本即 1 | `xz_protocol::binary::tests::v1_is_bare_opus_without_header`、`xz_protocol::binary::tests::v1_rejects_empty_buffer` |
-| E2 | **v2 帧头 = 16 字节** | `u16 version(=2) | u16 type | u32 reserved | u32 timestamp(字节 8..12) | u32 payload_size(字节 12..16)`，payload 从 16 开始；`payload_size` 与实际长度不符必须报 `PayloadMismatch` | `xz_protocol::binary::tests::v2_wire_layout_matches_firmware`、`xz_protocol::binary::tests::v2_rejects_declared_size_mismatch` |
-| E3 | **v3 帧头 = 4 字节** | `u8 type | u8 reserved | u16 payload_size(字节 2..4)`，payload 从 4 开始；**无 timestamp、无 version**；长度不符报错 | `xz_protocol::binary::tests::v3_wire_layout_matches_firmware`、`xz_protocol::binary::tests::v3_rejects_declared_size_mismatch` |
+| E2 | **v2 帧头 = 16 字节** | `u16 version(=2) | u16 type | u32 reserved | u32 timestamp(字节 8..12) | u32 payload_size(字节 12..16)`，payload 从 16 开始；`payload_size` 与实际长度不符必须报 `PayloadMismatch` | `xz_protocol::binary::tests::v2_header_places_timestamp_at_bytes_8_to_12`、`xz_protocol::binary::tests::v2_rejects_declared_size_mismatch` |
+| E3 | **v3 帧头 = 4 字节** | `u8 type | u8 reserved | u16 payload_size(字节 2..4)`，payload 从 4 开始；**无 timestamp、无 version**；长度不符报错 | `xz_protocol::binary::tests::v3_header_is_4_bytes_without_timestamp`、`xz_protocol::binary::tests::v3_rejects_declared_size_mismatch` |
 | E4 | **短帧拒绝** | v2/v3 短于帧头长度、v1 为空缓冲区时必须返回 `FrameError::TooShort{len,needed}`，不得越界读 | `xz_protocol::binary::tests::too_short_frames_are_rejected` |
-| E5 | **type 常量** | `0=audio`、`1=json`、`2=speex`；v2 的 type 位于字节 2..4，v3 位于字节 0；v1 无 type（恒为 audio） | `xz_protocol::binary::tests::v2_wire_layout_matches_firmware`、`xz_protocol::binary::tests::v3_wire_layout_matches_firmware` |
+| E5 | **type 常量** | `0=audio`、`1=json`、`2=speex`；v2 的 type 位于字节 2..4，v3 位于字节 0；v1 无 type（恒为 audio） | `xz_protocol::binary::tests::v2_header_places_timestamp_at_bytes_8_to_12`、`xz_protocol::binary::tests::v3_header_is_4_bytes_without_timestamp` |
 | E6 | **版本来源与解析** | 版本只能来自 OTA `websocket.version`（`ProtocolVersion::from_wire(1|2|3)`，其他值报 `UnsupportedVersion`），并用 `AudioFrame::parse(version, buf)` 显式解析；**禁止按首字节嗅探**（v1 无头，首字节是 opus 数据） | `xz_protocol::binary::tests::from_wire_rejects_unknown_versions`、`xz_protocol::binary::tests::parse_dispatches_by_negotiated_version` |
 
 > 设备端对 v2/v3 头与 payload 对不上的包会**回退按裸 opus 处理**（`ws_tls_protocol.c:200-228`）；本仓库出于 fail-fast 原则返回 `PayloadMismatch`，由调用方决定是否回退。这一差异须在接入层显式处理，不得静默。
@@ -102,7 +102,7 @@
 
 | ID | 契约 | 冻结内容 | 测试函数 |
 |---|---|---|---|
-| F1 | **`config.yaml` 兼容上游结构** | `server.{ip,port,http_port,websocket,timezone_offset}`、`xiaozhi.{type,version,transport,audio_params}`、`selected_module` + 同名 provider 节按名寻址 | `xz_core::config::tests::parses_upstream_like_config` |
+| F1 | **`config.yaml` 兼容上游结构** | `server.{ip,port,http_port,websocket,timezone_offset}`、`xiaozhi.{type,version,transport,audio_params,websocket_protocol_version}`、`selected_module` + 同名 provider 节按名寻址。`websocket_protocol_version` 为小鸿兼容增项，缺省 1 | `xz_core::config::tests::parses_upstream_like_config` |
 
 ---
 
@@ -123,9 +123,9 @@ cargo fmt --all -- --check
 | crate | 测试数 | 说明 |
 |---|---|---|
 | `xz-core` | 2 | 音频换算、配置解析 |
-| `xz-protocol` | 20 | OTA 响应模型、文本帧枚举、二进制帧头 |
+| `xz-protocol` | 25 | OTA 响应模型、文本帧枚举、二进制帧头 |
 | `xz-provider` | 2 | provider 注册表（与协议契约无关，保留） |
-| `xz-server` | 14 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为 |
+| `xz-server` | 15 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为 |
 
 维护者改动任一契约条目时的步骤：
 
