@@ -39,7 +39,9 @@ pub struct EnergyVad {
 impl EnergyVad {
     pub fn from_entry(entry: &ProviderEntry) -> Self {
         Self {
-            threshold_rms: extra_f64(entry, "threshold").unwrap_or(0.01),
+            // i16 PCM 的 RMS 量纲是幅度值，不是归一化到 [0,1]；0.01 会让任何非零样本
+            // 都判为语音。默认取约 300（≈ -40dBFS 附近）以区分语音帧与底噪。
+            threshold_rms: extra_f64(entry, "threshold").unwrap_or(300.0),
             silence_frames: extra_u64(entry, "silence_frames").unwrap_or(3).max(1) as u32,
             speech_seen: false,
             silence_run: 0,
@@ -187,6 +189,7 @@ impl Tts for FixtureTts {
         Ok((0..self.frames_per_sentence)
             .map(|i| {
                 let mut frame = vec![seed.wrapping_add(i as u8); self.frame_size.max(1)];
+                // 0xFC 是幻数：标记这是 fixture 生成的假帧，真实 Opus 帧不做此约定。
                 frame[0] = 0xFC;
                 frame
             })

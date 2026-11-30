@@ -4,6 +4,7 @@
 //! 再按该条目的 `type` 找注册表工厂。任何一级缺失都返回带上下文的 `Error::Config`，
 //! 不允许静默跳过。
 
+use tracing::warn;
 use xz_core::config::{Config, ProviderEntry, ProviderTable};
 use xz_core::{Error, Result};
 
@@ -111,8 +112,31 @@ fn tts_registry() -> Registry<Box<dyn Tts>> {
     reg
 }
 
+/// 检查选中条目里是否混用 fixture：fixture 只服务测试，真机接入必须显式告警，
+/// 避免把 80B Opus 帧当小端 PCM (`PcmLeCodec`) 静默误解析。
+fn warn_fixture_providers(config: &Config) {
+    let selected = &config.selected_module;
+    for (layer, name, table) in [
+        ("VAD", selected.vad.as_str(), &config.vad),
+        ("ASR", selected.asr.as_str(), &config.asr),
+        ("LLM", selected.llm.as_str(), &config.llm),
+        ("TTS", selected.tts.as_str(), &config.tts),
+    ] {
+        if let Some(entry) = table.select(name) {
+            if entry.r#type == "fixture" {
+                warn!(
+                    layer = %layer,
+                    provider = %name,
+                    "选中 fixture provider（仅用于测试）：真实设备音频会被 PCM 直通解码器误解析，codec 尚未纳入 selected_module"
+                );
+            }
+        }
+    }
+}
+
 /// 按配置构建一次会话所需全部 provider。每个连接都应调用一次以获得独立状态。
 pub fn build_session_providers(config: &Config) -> Result<ProviderBundle> {
+    warn_fixture_providers(config);
     let selected = &config.selected_module;
     Ok(ProviderBundle {
         codec: Box::new(PcmLeCodec),

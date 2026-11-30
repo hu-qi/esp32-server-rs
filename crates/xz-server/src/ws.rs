@@ -16,7 +16,7 @@ use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Listen, ServerMessage};
 
 use crate::session::{
-    spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, TTS_TAIL_WINDOW,
+    spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, STOP_UPLINK_WINDOW,
 };
 use crate::AppState;
 
@@ -111,13 +111,16 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
                         }
 
                         if matches!(parsed, ClientMessage::Abort(_)) {
-                            // abort 必须立刻生效：先自增代次使在途帧失效，再通知 actor 清状态。
+                            // abort：先清空旧代次已排队的下行，再自增代次使在途输出失效，
+                            // 最后通知 actor。actor 会用新代次补发一条 `tts stop`
+                            // （docs/knowledge/02 §9.8），因此必须在自增前完成清队列，
+                            // 否则会把这唯一的收尾帧一并丢掉。
+                            if let Some(rx) = output_rx.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
                             abort.abort();
                             if let Some(tx) = &command_tx {
                                 let _ = tx.send(SessionCommand::Abort).await;
-                            }
-                            if let Some(rx) = output_rx.as_mut() {
-                                while rx.try_recv().is_ok() {}
                             }
                             continue;
                         }
@@ -154,7 +157,7 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
                                     params,
                                     version,
                                     hello.session_id.clone(),
-                                    TTS_TAIL_WINDOW,
+                                    STOP_UPLINK_WINDOW,
                                     abort.clone(),
                                 );
                                 command_tx = Some(tx);

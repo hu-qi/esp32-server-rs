@@ -6,20 +6,21 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, warn};
 use xz_core::audio::AudioParams;
 use xz_core::{Error, Result};
 use xz_protocol::binary::{AudioFrame, ProtocolVersion, TYPE_AUDIO};
 use xz_protocol::json::{ServerMessage, TextPayload, Tts, TtsState};
 use xz_provider::{LlmChunk, Message, ProviderBundle, Role};
 
-/// 下行音频末帧后到 `tts stop` 的尾窗。小鸿固件在 VAD 段结束后才发 `listen stop`，
-/// 且要求 stop 后保留 ≥200ms 收尾窗口（`docs/knowledge/03-...` 第 8/9 节）。
-pub const TTS_TAIL_WINDOW: Duration = Duration::from_millis(200);
+/// `listen stop` 之后的上行收尾窗口。小鸿固件在 VAD 段结束时发 `listen stop`，
+/// 但最后 1~2 帧二进制可能仍在途；服务端不能收到 stop 就立即关闭音频通道
+/// （`docs/knowledge/03-xiaohong-device-integration.md` §8.1、§9.3；设备依据 `agent_task.c:878-901`）。
+pub const STOP_UPLINK_WINDOW: Duration = Duration::from_millis(200);
 
 const SYSTEM_PROMPT: &str = "你是一个简洁、友好的语音助手，回答尽量口语化且短。";
 
@@ -122,7 +123,8 @@ pub struct VoiceSession {
     tts: Box<dyn xz_provider::Tts>,
     history: Vec<Message>,
     generation: u64,
-    tail_window: Duration,
+    stop_window: Duration,
+    stop_window_deadline: Option<Instant>,
     timestamp_ms: u32,
 }
 
@@ -132,7 +134,7 @@ impl VoiceSession {
         audio_params: AudioParams,
         version: ProtocolVersion,
         session_id: String,
-        tail_window: Duration,
+        stop_window: Duration,
     ) -> Self {
         Self {
             state: SessionState::Idle,
@@ -146,7 +148,8 @@ impl VoiceSession {
             tts: providers.tts,
             history: Vec::new(),
             generation: 0,
-            tail_window,
+            stop_window,
+            stop_window_deadline: None,
             timestamp_ms: 0,
         }
     }
@@ -158,17 +161,62 @@ impl VoiceSession {
     pub fn on_listen_start(&mut self, generation: u64) {
         self.generation = generation;
         self.state = next_state(self.state, SessionEvent::ListenStart);
+        self.stop_window_deadline = None;
         self.vad.reset();
     }
 
-    pub fn on_listen_stop(&mut self) {
-        self.state = next_state(self.state, SessionEvent::ListenStop);
-        self.vad.reset();
+    /// `listen stop`：当前句立即收尾并驱动一轮 LLM/TTS，同时开启上行收尾窗口，
+    /// 窗口内继续接纳在途音频帧（不依赖服务端 VAD 是否已经切句）。
+    pub async fn on_listen_stop(
+        &mut self,
+        token: &AbortToken,
+        sink: &mut dyn SessionSink,
+    ) -> Result<()> {
+        if self.state != SessionState::Listening {
+            debug!(
+                state = ?self.state,
+                "非 Listening 状态收到 listen stop，忽略 ASR 收尾"
+            );
+            return Ok(());
+        }
+        self.finalize_asr(token, sink).await?;
+        // 收尾窗口从「本轮 LLM/TTS 完成、actor 重新可处理命令」起算：
+        // 期间到达（或已排队）的在途帧仍能进入 VAD/ASR，不会被下行耗时挤掉。
+        self.stop_window_deadline = Some(Instant::now() + self.stop_window);
+        if self.state == SessionState::Listening {
+            self.state = next_state(self.state, SessionEvent::ListenStop);
+        }
+        Ok(())
     }
 
-    pub fn abort(&mut self) {
+    /// 收尾窗口到期：关闭上行通道并回到 Idle。
+    pub fn close_stop_window(&mut self) {
+        if self.stop_window_deadline.take().is_some() {
+            self.state = SessionState::Idle;
+            self.vad.reset();
+        }
+    }
+
+    pub fn stop_window_deadline(&self) -> Option<Instant> {
+        self.stop_window_deadline
+    }
+
+    pub async fn abort(&mut self, generation: u64, sink: &mut dyn SessionSink) -> Result<()> {
+        self.generation = generation;
         self.state = next_state(self.state, SessionEvent::Abort);
+        self.stop_window_deadline = None;
         self.vad.reset();
+        // 上游 abortHandler.py:9-19：清队列后补一条 `tts stop`，设备靠它结束播放态。
+        self.emit(
+            sink,
+            generation,
+            OutputPayload::Text(ServerMessage::Tts(Tts {
+                state: TtsState::Stop,
+                text: None,
+                session_id: Some(self.session_id.clone()),
+            })),
+        )
+        .await
     }
 
     /// 处理一个设备二进制帧：按协商版本解析 → 解码 → VAD → ASR，句尾触发一轮 LLM/TTS。
@@ -178,25 +226,47 @@ impl VoiceSession {
         token: &AbortToken,
         sink: &mut dyn SessionSink,
     ) -> Result<()> {
-        if self.state != SessionState::Listening {
+        let accepting =
+            self.state == SessionState::Listening || self.stop_window_deadline.is_some();
+        if !accepting {
+            debug!(
+                state = ?self.state,
+                len = buf.len(),
+                "非 Listening 且无 stop 收尾窗口，丢弃上行音频帧"
+            );
             return Ok(());
         }
         let frame =
             AudioFrame::parse(self.version, buf).map_err(|e| Error::Protocol(e.to_string()))?;
         if frame.kind != TYPE_AUDIO {
+            debug!(kind = frame.kind, "非音频类型的二进制帧，忽略");
             return Ok(());
         }
         let pcm = self.decoder.decode(frame.payload)?;
         let (_speech, segment_end) = self.vad.push(&pcm);
         let _ = self.asr.feed(&pcm).await?;
-        if segment_end {
-            if let Some(text) = self.asr.finish().await? {
-                if !text.trim().is_empty() {
-                    self.run_turn(text, token, sink).await?;
-                }
-            }
+        // 收尾窗口内只接纳在途帧，不再发起新的一轮对话。
+        if segment_end
+            && self.state == SessionState::Listening
+            && self.stop_window_deadline.is_none()
+        {
+            self.finalize_asr(token, sink).await?;
         }
         Ok(())
+    }
+
+    async fn finalize_asr(&mut self, token: &AbortToken, sink: &mut dyn SessionSink) -> Result<()> {
+        match self.asr.finish().await? {
+            Some(text) if !text.trim().is_empty() => self.run_turn(text, token, sink).await,
+            Some(_) => {
+                debug!("ASR 收尾返回空文本，忽略");
+                Ok(())
+            }
+            None => {
+                debug!("ASR 收尾无文本，忽略");
+                Ok(())
+            }
+        }
     }
 
     async fn run_turn(
@@ -281,16 +351,8 @@ impl VoiceSession {
                             .timestamp_ms
                             .wrapping_add(self.audio_params.frame_duration);
                     }
-                    self.emit(
-                        sink,
-                        generation,
-                        OutputPayload::Text(ServerMessage::Tts(Tts {
-                            state: TtsState::SentenceEnd,
-                            text: Some(sentence.clone()),
-                            session_id: Some(self.session_id.clone()),
-                        })),
-                    )
-                    .await?;
+                    // `sentence_end` 服务端从不发送（docs/knowledge/02 §6、§9.10），
+                    // 仅设备/digital-human 客户端解析，Rust 服务端不得主动下发。
                     assistant_text.push_str(&sentence);
                 }
                 LlmChunk::ToolCall(_) => {}
@@ -303,12 +365,6 @@ impl VoiceSession {
             return Ok(());
         }
 
-        if !self.tail_window.is_zero() {
-            tokio::time::sleep(self.tail_window).await;
-        }
-        if token.is_aborted(generation) {
-            return Ok(());
-        }
         self.emit(
             sink,
             generation,
@@ -362,7 +418,7 @@ pub fn spawn_session(
     audio_params: AudioParams,
     version: ProtocolVersion,
     session_id: String,
-    tail_window: Duration,
+    stop_window: Duration,
     token: AbortToken,
 ) -> (mpsc::Sender<SessionCommand>, mpsc::Receiver<SessionOutput>) {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(64);
@@ -370,18 +426,41 @@ pub fn spawn_session(
 
     tokio::spawn(async move {
         let mut session =
-            VoiceSession::new(providers, audio_params, version, session_id, tail_window);
+            VoiceSession::new(providers, audio_params, version, session_id, stop_window);
         let mut sink = ChannelSink { tx: out_tx };
-        while let Some(cmd) = cmd_rx.recv().await {
-            match cmd {
-                SessionCommand::ListenStart => session.on_listen_start(token.generation()),
-                SessionCommand::ListenStop => session.on_listen_stop(),
-                SessionCommand::Abort => session.abort(),
-                SessionCommand::Audio(buf) => {
-                    if let Err(e) = session.push_frame(&buf, &token, &mut sink).await {
-                        warn!(error = %e, "音频帧处理失败");
+        loop {
+            let deadline = session
+                .stop_window_deadline()
+                .map(tokio::time::Instant::from_std);
+            let timer = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    match cmd {
+                        SessionCommand::ListenStart => session.on_listen_start(token.generation()),
+                        SessionCommand::ListenStop => {
+                            if let Err(e) = session.on_listen_stop(&token, &mut sink).await {
+                                warn!(error = %e, "listen stop 收尾失败");
+                            }
+                        }
+                        SessionCommand::Abort => {
+                            if let Err(e) = session.abort(token.generation(), &mut sink).await {
+                                warn!(error = %e, "abort 处理失败");
+                            }
+                        }
+                        SessionCommand::Audio(buf) => {
+                            if let Err(e) = session.push_frame(&buf, &token, &mut sink).await {
+                                warn!(error = %e, "音频帧处理失败");
+                            }
+                        }
                     }
                 }
+                _ = timer => session.close_stop_window(),
             }
         }
     });
@@ -433,12 +512,16 @@ mod tests {
         }
     }
 
-    fn session(tail: Duration) -> VoiceSession {
-        session_with(params(), tail)
+    fn session(stop_window: Duration) -> VoiceSession {
+        session_with(params(), ProtocolVersion::V2, stop_window)
     }
 
-    fn session_with(params: AudioParams, tail: Duration) -> VoiceSession {
-        VoiceSession::new(bundle(), params, ProtocolVersion::V2, "sess-1".into(), tail)
+    fn session_with(
+        params: AudioParams,
+        version: ProtocolVersion,
+        stop_window: Duration,
+    ) -> VoiceSession {
+        VoiceSession::new(bundle(), params, version, "sess-1".into(), stop_window)
     }
 
     #[derive(Default)]
@@ -579,6 +662,58 @@ mod tests {
             assert_eq!(parsed.payload.len(), 8);
         }
         assert_eq!(session.state, SessionState::Idle);
+
+        // 下行文本顺序：stt → tts start → 每句 sentence_start → 帧 → 下一句，末句后 tts stop。
+        let stt_pos = texts
+            .iter()
+            .position(|m| matches!(m, ServerMessage::Stt(_)))
+            .expect("必须有 stt");
+        let start_pos = texts
+            .iter()
+            .position(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Start))
+            .expect("必须有 tts start");
+        assert!(stt_pos < start_pos, "stt 必须在 tts start 之前");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(
+                    |m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceStart)
+                )
+                .count(),
+            2,
+            "两句应各有一次 sentence_start"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceEnd)),
+            "服务端不得下发 tts sentence_end（docs/knowledge/02 §9.10）"
+        );
+        assert!(
+            matches!(texts.last().copied(), Some(ServerMessage::Tts(t)) if t.state == TtsState::Stop),
+            "最后一条文本必须是 tts stop"
+        );
+
+        // 每句音频帧必须在该句 sentence_start 之后发出，且所有帧都落在两句之内。
+        let first_sentence_start = sink
+            .outputs
+            .iter()
+            .position(|o| {
+                matches!(
+                    &o.payload,
+                    OutputPayload::Text(ServerMessage::Tts(t)) if t.state == TtsState::SentenceStart
+                )
+            })
+            .expect("必须有 sentence_start");
+        let first_audio = sink
+            .outputs
+            .iter()
+            .position(|o| matches!(&o.payload, OutputPayload::Audio(_)))
+            .expect("必须有音频帧");
+        assert!(
+            first_sentence_start < first_audio,
+            "音频帧必须在该句 sentence_start 之后"
+        );
     }
 
     /// 下行帧时间戳按设备 hello 上报的 frame_duration 递增（24k/60ms 用例），不使用服务端默认。
@@ -592,7 +727,7 @@ mod tests {
         };
         let frame_len = params.samples_per_frame();
         assert_eq!(frame_len, 1440);
-        let mut session = session_with(params, Duration::ZERO);
+        let mut session = session_with(params, ProtocolVersion::V2, Duration::ZERO);
         let token = AbortToken::new();
         session.on_listen_start(token.generation());
         let mut sink = CollectSink::default();
@@ -700,8 +835,172 @@ mod tests {
         );
     }
 
+    /// 真机等价路径：设备本地 VAD 已切句、只发 `listen stop`，服务端也必须收尾出 stt/tts。
+    #[tokio::test]
+    async fn listen_stop_finalizes_asr_and_drives_turn_without_vad_end() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        // 纯上行语音帧，没有尾随静音，服务端 VAD 不会自行切句。
+        for _ in 0..4 {
+            session
+                .push_frame(&frame_bytes(1200), &token, &mut sink)
+                .await
+                .unwrap();
+        }
+        assert!(sink.outputs.is_empty(), "VAD 未切句前不应有下行");
+
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
+
+        let texts: Vec<&ServerMessage> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Text(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(
+            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿。"))
+        ));
+        assert!(texts
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Start)));
+        assert!(
+            matches!(texts.last().copied(), Some(ServerMessage::Tts(t)) if t.state == TtsState::Stop)
+        );
+        assert!(!texts
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceEnd)));
+    }
+
+    struct CountingAsr {
+        samples: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl xz_provider::Asr for CountingAsr {
+        async fn feed(&mut self, pcm: &[i16]) -> Result<Option<String>> {
+            self.samples
+                .fetch_add(pcm.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+        async fn finish(&mut self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn sample_rate(&self) -> u32 {
+            16000
+        }
+    }
+
+    fn counting_bundle(samples: Arc<std::sync::atomic::AtomicUsize>) -> ProviderBundle {
+        ProviderBundle {
+            codec: Box::new(PcmLeCodec),
+            vad: Box::new(EnergyVad::from_entry(&fixture_entry(
+                "VAD",
+                serde_json::json!({"silence_frames": 3}),
+            ))),
+            asr: Box::new(CountingAsr { samples }),
+            llm: Box::new(FixtureLlm::from_entry(&fixture_entry(
+                "LLM",
+                serde_json::json!({}),
+            ))),
+            tts: Box::new(FixtureTts::from_entry(&fixture_entry(
+                "TTS",
+                serde_json::json!({}),
+            ))),
+        }
+    }
+
+    /// stop 收尾窗口内到达的在途帧必须继续喂给 ASR，不得静默丢弃。
+    #[tokio::test]
+    async fn inflight_frames_within_stop_window_are_fed_to_asr() {
+        let samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut session = VoiceSession::new(
+            counting_bundle(samples.clone()),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            Duration::from_millis(200),
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        session
+            .push_frame(&frame_bytes(1200), &token, &mut sink)
+            .await
+            .unwrap();
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
+        assert_eq!(session.state, SessionState::Idle);
+        let before = samples.load(std::sync::atomic::Ordering::SeqCst);
+
+        // stop 之后、窗口到期前到达的两帧属于在途音频。
+        for _ in 0..2 {
+            session
+                .push_frame(&frame_bytes(1200), &token, &mut sink)
+                .await
+                .unwrap();
+        }
+        let after = samples.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            after - before,
+            2 * params().samples_per_frame(),
+            "窗口内每帧都必须进入 ASR"
+        );
+
+        session.close_stop_window();
+        session
+            .push_frame(&frame_bytes(1200), &token, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(
+            samples.load(std::sync::atomic::Ordering::SeqCst),
+            after,
+            "窗口到期后的帧必须被丢弃"
+        );
+    }
+
     #[test]
-    fn default_tail_window_is_at_least_200ms() {
-        assert!(TTS_TAIL_WINDOW >= Duration::from_millis(200));
+    fn default_stop_window_is_at_least_200ms() {
+        assert!(STOP_UPLINK_WINDOW >= Duration::from_millis(200));
+    }
+
+    /// abort 清队列后必须用新代次补发一条 `tts stop`（docs/knowledge/02 §9.8）。
+    #[tokio::test]
+    async fn abort_emits_tts_stop_with_current_generation() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        token.abort();
+        let generation = token.generation();
+        session.abort(generation, &mut sink).await.unwrap();
+
+        assert_eq!(sink.outputs.len(), 1);
+        let out = &sink.outputs[0];
+        assert_eq!(out.generation, generation);
+        assert!(matches!(
+            &out.payload,
+            OutputPayload::Text(ServerMessage::Tts(t)) if t.state == TtsState::Stop
+        ));
+        assert!(!token.is_aborted(out.generation), "收尾帧必须使用当前代次");
+    }
+
+    /// 下行二进制帧必须按协商版本编码：v1 裸载荷 / v3 4 字节头。
+    #[test]
+    fn downlink_encodes_negotiated_version() {
+        let payload = vec![0xFCu8, 1, 2, 3];
+        let v1 = session_with(params(), ProtocolVersion::V1, Duration::ZERO);
+        assert_eq!(v1.encode_audio(&payload), payload, "v1 必须是裸载荷");
+        let v3 = session_with(params(), ProtocolVersion::V3, Duration::ZERO);
+        let encoded = v3.encode_audio(&payload);
+        let parsed = AudioFrame::parse_v3(&encoded).expect("v3 帧必须合法");
+        assert_eq!(parsed.kind, TYPE_AUDIO);
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(encoded.len(), payload.len() + 4, "v3 头固定 4 字节");
     }
 }
