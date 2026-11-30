@@ -49,6 +49,9 @@ pub const MAX_AGGREGATE_BYTES_MCP: usize = 8192;
 /// [`MAX_AGGREGATE_BYTES_MCP`] 必须不小于此值，否则仍会误断合法请求。
 const ESP32_MCP_MAX_PAYLOAD_BYTES: usize = 8000;
 
+/// 编译期约束：MCP 文本上限必须覆盖 ESP32 固件的最大 `tools/list` payload。
+const _: () = assert!(MAX_AGGREGATE_BYTES_MCP >= ESP32_MCP_MAX_PAYLOAD_BYTES);
+
 /// 单个二进制帧（音频）字节上限。小鸿 `ws_tls_client.c:388-400`。
 pub const MAX_FRAME_BYTES: usize = 4096;
 
@@ -827,10 +830,6 @@ close_connection_no_voice_time: 120
             ..Default::default()
         };
         assert_eq!(inbound_text_limit(&features), MAX_AGGREGATE_BYTES_MCP);
-        assert!(
-            MAX_AGGREGATE_BYTES_MCP >= ESP32_MCP_MAX_PAYLOAD_BYTES,
-            "mcp 文本上限必须覆盖 ESP32 的 {ESP32_MCP_MAX_PAYLOAD_BYTES}B"
-        );
         // 3KB 的 tools/list 请求
         assert_eq!(check_inbound_text(3 * 1024, &features), Ok(()));
         // ESP32 声明的最大 payload 同样必须放行
