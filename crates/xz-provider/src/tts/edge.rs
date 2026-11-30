@@ -424,6 +424,35 @@ mod tests {
         assert_ne!(sec_ms_gec(ns, "token-a"), sec_ms_gec(ns, "token-b"));
     }
 
+    /// 需求要求兼容三个配置键名：任一提供都应原样生效。
+    #[test]
+    fn token_from_each_config_key_alias() {
+        for key in ["trusted_client_token", "trusted-client-token", "token"] {
+            let tts = from_entry(&entry(serde_json::json!({ key: "cfg-token-abc" }))).unwrap();
+            assert_eq!(tts.trusted_token, "cfg-token-abc", "配置键 {key} 未生效");
+        }
+    }
+
+    /// 配置键优先于环境变量；仅空白的环境变量等同未配置，仍须构造期报错。
+    #[test]
+    fn config_token_precedes_env_and_blank_env_is_missing() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(TRUSTED_TOKEN_ENV, "env-loses");
+        let tts = from_entry(&entry(serde_json::json!({"token": "cfg-wins"}))).unwrap();
+        assert_eq!(tts.trusted_token, "cfg-wins");
+
+        std::env::set_var(TRUSTED_TOKEN_ENV, "   ");
+        let err = build(&entry(serde_json::json!({})))
+            .err()
+            .expect("仅空白的环境变量等同未配置，必须构造期失败");
+        std::env::remove_var(TRUSTED_TOKEN_ENV);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("trusted_client_token") && msg.contains(TRUSTED_TOKEN_ENV),
+            "错误应点明配置键与环境变量名: {msg}"
+        );
+    }
+
     #[test]
     fn default_voice_and_sample_rate() {
         let tts = from_entry(&entry_with_token(serde_json::json!({}))).unwrap();
