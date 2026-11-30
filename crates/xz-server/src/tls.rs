@@ -335,6 +335,63 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// 契约 F3（**真实设备路径**）：小鸿自建服务器链路走 mongoose 内建 TLS1.3，
+    /// 其 ClientHello 的 supported_versions 只有 0x0304、且只提供
+    /// `TLS_CHACHA20_POLY1305_SHA256`（`mongoose.c:12717` 固定数组；`MG_ENABLE_CHACHA20`
+    /// 默认 1，见 `mongoose.h:1096-1097`）。因此服务端缺省配置（min 1.2，允许 1.3）
+    /// **必须**能与「只发 TLS1.3 + 仅 ChaCha20」的客户端握手。
+    ///
+    /// 这条用例存在的意义：PR 若把 cipher list 当成「必须静态 RSA」的唯一去路，
+    /// 反而会漏掉真实设备的握手段。`set_cipher_list` 只影响 < TLS1.3 的套件，
+    /// TLS1.3 星级必须靠 OpenSSL 默认清单保留 ChaCha20。
+    #[tokio::test]
+    async fn acceptor_negotiates_tls13_with_chacha20_only_client_like_xiaohong() {
+        let (cert, key, _dir) = self_signed();
+        let cfg = tls_cfg(&cert, &key); // 缺省 min 1.2
+        let acceptor = build_acceptor(&cfg).expect("应能构造 acceptor");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut s = handshake(acceptor.context(), stream).await.unwrap();
+            s.write_all(b"ok").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        // 客户端侧模拟小鸿 mongoose：只允许 TLS1.3，且只提供 CHACHA20
+        let mut b = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        b.set_verify(SslVerifyMode::NONE);
+        b.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        b.set_max_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        b.set_ciphersuites("TLS_CHACHA20_POLY1305_SHA256").unwrap();
+        let connector = b.build();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let ssl = connector
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let mut client = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+        Pin::new(&mut client)
+            .connect()
+            .await
+            .expect("小鸿 TLS1.3 + 仅 ChaCha20 必须握手成功（set_cipher_list 不覆盖 TLS1.3 套件）");
+
+        assert_eq!(client.ssl().version_str(), "TLSv1.3");
+        assert_eq!(
+            client.ssl().current_cipher().unwrap().name(),
+            "TLS_CHACHA20_POLY1305_SHA256"
+        );
+
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        server.await.unwrap();
+    }
+
     /// 契约 F3：`min_version = 1.3` 时必须拒绝只支持 TLS1.2 的客户端
     /// （用于验证「不要把服务端配成只开 1.3」的后果是设备连不上，配置需自证）。
     #[tokio::test]
