@@ -9,6 +9,9 @@
 use serde::{Deserialize, Serialize};
 use xz_core::audio::AudioParams;
 
+use crate::iot::{IotDownlink, IotUplink};
+use crate::mcp::JsonRpc;
+
 /// 上行消息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -16,7 +19,7 @@ pub enum ClientMessage {
     Hello(Hello),
     Abort(Abort),
     Listen(Listen),
-    Iot(Iot),
+    Iot(IotUplink),
     Mcp(Mcp),
     Ping(Ping),
     #[serde(other)]
@@ -76,22 +79,16 @@ pub enum ListenMode {
     Realtime,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Iot {
-    #[serde(default)]
-    pub descriptors: Option<serde_json::Value>,
-    #[serde(default)]
-    pub states: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Mcp {
-    #[serde(default)]
-    pub payload: Option<serde_json::Value>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Ping {}
+
+/// mcp 帧体：外层固定 `{"type":"mcp","payload":<JSON-RPC>}`。payload 用松散 `Value`
+/// 承载，因为设备回执的 JSON-RPC 变体多（result / error / 仅 method）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Mcp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
 
 /// 下行消息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -101,10 +98,24 @@ pub enum ServerMessage {
     Stt(TextPayload),
     Tts(Tts),
     Llm(Llm),
-    Iot(Iot),
+    Iot(IotDownlink),
     Mcp(Mcp),
     #[serde(other)]
     Unknown,
+}
+
+impl ServerMessage {
+    /// 用 JSON-RPC 报文构造 mcp 下行帧，避免调用方手拼 `{"type":"mcp","payload":...}`。
+    pub fn mcp(payload: serde_json::Value) -> Self {
+        ServerMessage::Mcp(Mcp {
+            payload: Some(payload),
+        })
+    }
+
+    /// 用 [`JsonRpc`] 构造 mcp 下行帧。
+    pub fn jsonrpc(rpc: JsonRpc) -> Self {
+        Self::mcp(rpc.into_value())
+    }
 }
 
 /// 下行 server hello。
@@ -246,8 +257,8 @@ mod tests {
         let ClientMessage::Iot(iot) = iot else {
             panic!("应为 Iot: {iot:?}");
         };
-        assert!(iot.descriptors.is_some());
-        assert!(iot.states.is_some());
+        assert_eq!(iot.parse_descriptors()[0].name, "扬声器");
+        assert_eq!(iot.parse_states()[0].state["volume"], serde_json::json!(50));
 
         let mcp: ClientMessage =
             serde_json::from_str(r#"{"type":"mcp","payload":{"jsonrpc":"2.0","id":1}}"#).unwrap();

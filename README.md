@@ -38,8 +38,18 @@ curl -H 'device-id: aa:bb:cc:dd:ee:ff' -H 'user-agent: xiaohong-ota/1.0' http://
 - ✅ 协议数据结构：hello/abort/listen/iot/mcp/ping、stt/tts/llm、OTA 响应、v1/v2/v3 音频帧
 - ✅ OTA 接口（header 解析 + WS 地址推导）
 - ✅ WS 会话（device-id 校验、hello 回显、空闲超时）
+- ✅ 设备工具链：iot 能力 → ToolSpec → 下行 `commands`；设备 MCP `initialize/tools/list/tools/call`（id 1/2/≥3、30s 超时、工具白名单）；工具结果回填 OpenAI `tool_call_id/tool_calls`
 - ⏳ 音频链路（VAD/ASR/TTS 串联）——见 `docs/knowledge/` 与 Issue 列表
-- ⏳ MQTT+UDP 网关、MCP 工具链、小鸿真机联调
+- ⏳ MQTT+UDP 网关、小鸿真机联调
+
+## 安全边界与部署前提
+
+- **无鉴权（沿用上游语义）**：WS 接入仅校验请求头 `device-id` 是否存在，OTA 接口不校验来源，
+  设备声明什么能力就登记什么工具。**只应部署在可信内网**，不得直接暴露到公网；
+  公网部署必须在反向代理层加设备级鉴权（不在本仓库范围）。
+- **工具执行范围**：LLM 只能调用**该设备自己声明过**的 iot method / mcp tool（白名单），
+  未知工具返回错误且不下发任何帧；但工具一旦在设备侧存在，服务端不做事前用户确认。
+- **不在本仓库范围**：web 侧 MCP endpoint、数字人、跨设备工具共享、鉴权体系（见 Issue #5 边界）。
 
 ## 文档
 

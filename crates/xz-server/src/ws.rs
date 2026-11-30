@@ -12,7 +12,9 @@ use axum::response::IntoResponse;
 use tokio::time::{timeout, Duration};
 use tracing::{debug, info, warn};
 use xz_protocol::json::{ClientMessage, Listen, ServerMessage};
+use xz_protocol::mcp::{JsonRpc, MCP_TOOLS_CALL_ID_BASE, MCP_TOOLS_LIST_ID};
 
+use crate::session::WsSession;
 use crate::AppState;
 
 /// 缺 `device-id` 请求头时回给设备的文本。**逐字对齐上游** `core/websocket_server.py:99-102`：
@@ -52,6 +54,8 @@ pub async fn handle_ws(
 async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
     info!(device_id = %device_id, "device connected");
     let idle = Duration::from_secs(state.config.close_connection_no_voice_time);
+    // 会话状态随连接创建/销毁，不跨连接共享（设备工具表是该设备自己上报的）。
+    let mut ws_session = WsSession::new(device_id.clone());
 
     loop {
         let next = timeout(idle, socket.recv()).await;
@@ -59,11 +63,16 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
             Err(_) => {
                 info!(device_id = %device_id, "空闲超时，断开连接");
                 let _ = socket.send(Message::Close(None)).await;
+                ws_session.close();
                 return;
             }
-            Ok(None) => return,
+            Ok(None) => {
+                ws_session.close();
+                return;
+            }
             Ok(Some(Err(e))) => {
                 warn!(device_id = %device_id, error = %e, "读取失败");
+                ws_session.close();
                 return;
             }
             Ok(Some(Ok(m))) => m,
@@ -78,9 +87,10 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
                         continue;
                     }
                 };
-                if let Some(reply) = handle_client_message(&parsed, &state).await {
+                for reply in handle_client_message(&parsed, &mut ws_session, &state).await {
                     let reply = serde_json::to_string(&reply).unwrap_or_default();
                     if socket.send(Message::Text(reply.into())).await.is_err() {
+                        ws_session.close();
                         return;
                     }
                 }
@@ -93,34 +103,67 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
             _ => {}
         }
     }
+    ws_session.close();
     info!(device_id = %device_id, "device disconnected");
 }
 
-/// 文本消息处理：返回要回给设备的应答（None 表示不应答）。
-async fn handle_client_message(msg: &ClientMessage, state: &AppState) -> Option<ServerMessage> {
+/// 文本消息处理：返回需要回给设备的帧序列（空表示不应答）。
+///
+/// 一条消息可以产生多帧：hello 在 `features.mcp=true` 时按上游顺序回
+/// server hello → mcp `initialize`(id=1) → mcp `tools/list`(id=2)。
+pub async fn handle_client_message(
+    msg: &ClientMessage,
+    session: &mut WsSession,
+    state: &AppState,
+) -> Vec<ServerMessage> {
     match msg {
         ClientMessage::Hello(h) => {
+            session.features = h.features.clone();
             let params = h
                 .audio_params
                 .clone()
                 .unwrap_or_else(|| state.config.xiaozhi.audio_params.clone());
-            Some(ServerMessage::Hello(xz_protocol::json::ServerHello {
+            let session_id = uuid_like();
+            session.session_id = Some(session_id.clone());
+
+            let mut frames = vec![ServerMessage::Hello(xz_protocol::json::ServerHello {
                 version: state.config.xiaozhi.version,
                 transport: state.config.xiaozhi.transport.clone(),
-                session_id: uuid_like(),
+                session_id,
                 audio_params: Some(params),
-            }))
+            })];
+            // 未声明 features.mcp 的设备（如小鸿固件）不得收到任何 mcp 报文。
+            if session.features.mcp {
+                session.next_call_id = MCP_TOOLS_CALL_ID_BASE;
+                frames.push(ServerMessage::jsonrpc(JsonRpc::initialize(1)));
+                frames.push(ServerMessage::jsonrpc(JsonRpc::tools_list(
+                    MCP_TOOLS_LIST_ID,
+                )));
+                debug!(device_id = %session.device_id, "已下发 mcp initialize/tools_list");
+            }
+            frames
         }
         ClientMessage::Listen(Listen {
             state: listen_state,
             ..
         }) => {
             debug!(state = ?listen_state, "listen 状态切换");
-            None
+            Vec::new()
         }
-        ClientMessage::Abort(_) => None,
-        ClientMessage::Ping(_) => None, // TODO: 上游非 websocket 层 pong，需按协议调查后实现
-        ClientMessage::Iot(_) | ClientMessage::Mcp(_) | ClientMessage::Unknown => None,
+        ClientMessage::Abort(_) => Vec::new(),
+        ClientMessage::Ping(_) => Vec::new(), // TODO: 上游非 websocket 层 pong，需按协议调查后实现
+        ClientMessage::Iot(uplink) => {
+            session.handle_iot_uplink(uplink);
+            Vec::new()
+        }
+        ClientMessage::Mcp(mcp) => match &mcp.payload {
+            Some(payload) => session.handle_mcp_message(payload),
+            None => {
+                warn!(device_id = %session.device_id, "mcp 帧缺 payload，忽略");
+                Vec::new()
+            }
+        },
+        ClientMessage::Unknown => Vec::new(),
     }
 }
 
@@ -193,9 +236,13 @@ close_connection_no_voice_time: 120
             }),
             features: Default::default(),
         });
-        match handle_client_message(&hello, &state).await {
-            Some(ServerMessage::Hello(h)) => {
-                let p = h.audio_params.unwrap();
+        let mut session = WsSession::new("dev");
+        match handle_client_message(&hello, &mut session, &state)
+            .await
+            .as_slice()
+        {
+            [ServerMessage::Hello(h)] => {
+                let p = h.audio_params.clone().unwrap();
                 assert_eq!(
                     p.sample_rate, 16000,
                     "必须回显设备上报的采样率，而非服务端默认"
@@ -221,10 +268,12 @@ close_connection_no_voice_time: 120
             }),
             features: Default::default(),
         });
-        let Some(ServerMessage::Hello(h)) = handle_client_message(&hello, &state).await else {
-            panic!("应回 server hello");
+        let mut session = WsSession::new("dev");
+        let frames = handle_client_message(&hello, &mut session, &state).await;
+        let [ServerMessage::Hello(h)] = frames.as_slice() else {
+            panic!("应回 server hello: {frames:?}");
         };
-        let p = h.audio_params.expect("必须回显 audio_params");
+        let p = h.audio_params.clone().expect("必须回显 audio_params");
         assert_eq!(
             (p.sample_rate, p.frame_duration),
             (24000, 60),
@@ -239,7 +288,10 @@ close_connection_no_voice_time: 120
             state: xz_protocol::json::ListenState::Start,
             mode: Default::default(),
         });
-        assert!(handle_client_message(&msg, &state).await.is_none());
+        let mut session = WsSession::new("dev");
+        assert!(handle_client_message(&msg, &mut session, &state)
+            .await
+            .is_empty());
     }
 
     fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -298,8 +350,10 @@ close_connection_no_voice_time: 120
             audio_params: None,
             features: Default::default(),
         });
-        let reply = handle_client_message(&hello, &state).await.unwrap();
-        let v = serde_json::to_value(&reply).unwrap();
+        let mut session = WsSession::new("dev");
+        let frames = handle_client_message(&hello, &mut session, &state).await;
+        let reply = frames.first().expect("hello 至少回 server hello");
+        let v = serde_json::to_value(reply).unwrap();
         assert_eq!(v["type"], "hello");
         assert_eq!(v["transport"], "websocket");
         let sid = v["session_id"].as_str().expect("session_id 必须是字符串");
@@ -335,14 +389,90 @@ close_connection_no_voice_time: 120
             audio_params: None,
             features: Default::default(),
         });
-        let Some(ServerMessage::Hello(h)) = handle_client_message(&hello, &state).await else {
-            panic!("应回 server hello");
+        let mut session = WsSession::new("dev");
+        let frames = handle_client_message(&hello, &mut session, &state).await;
+        let [ServerMessage::Hello(h)] = frames.as_slice() else {
+            panic!("应回 server hello: {frames:?}");
         };
-        let p = h.audio_params.expect("必须携带 audio_params");
+        let p = h.audio_params.clone().expect("必须携带 audio_params");
         assert_eq!(
             (p.sample_rate, p.channels, p.frame_duration),
             (16000, 1, 40)
         );
         assert_eq!(p.format, "opus");
+    }
+
+    /// M2-2：hello 声明 features.mcp=true 时一次下发 3 帧，顺序与 id 固定。
+    #[tokio::test]
+    async fn hello_with_mcp_feature_sends_initialize_and_tools_list() {
+        let state = AppState { config: cfg() };
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: None,
+            features: xz_protocol::json::Features {
+                mcp: true,
+                ..Default::default()
+            },
+        });
+        let mut session = WsSession::new("dev");
+        let frames = handle_client_message(&hello, &mut session, &state).await;
+        assert_eq!(
+            frames.len(),
+            3,
+            "hello 后应下发 hello + initialize + tools/list"
+        );
+        assert!(matches!(frames[0], ServerMessage::Hello(_)));
+
+        let init = serde_json::to_value(&frames[1]).unwrap();
+        assert_eq!(init["type"], "mcp");
+        assert_eq!(init["payload"]["method"], "initialize");
+        assert_eq!(init["payload"]["id"], 1);
+        assert_eq!(
+            init["payload"]["params"]["protocolVersion"],
+            xz_protocol::mcp::MCP_PROTOCOL_VERSION
+        );
+
+        let list = serde_json::to_value(&frames[2]).unwrap();
+        assert_eq!(list["payload"]["method"], "tools/list");
+        assert_eq!(list["payload"]["id"], 2);
+        assert_eq!(session.next_call_id, 3, "tools/call 的 id 必须从 3 起自增");
+    }
+
+    /// 契约 C1 / 小鸿：features 不含 mcp 时不得下发任何 mcp 报文。
+    #[tokio::test]
+    async fn hello_without_mcp_feature_sends_only_server_hello() {
+        let state = AppState { config: cfg() };
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: None,
+            features: xz_protocol::json::Features::default(),
+        });
+        let mut session = WsSession::new("xiaohong");
+        let frames = handle_client_message(&hello, &mut session, &state).await;
+        assert_eq!(frames.len(), 1);
+        let only = serde_json::to_value(&frames[0]).unwrap();
+        assert_eq!(only["type"], "hello");
+    }
+
+    /// iot 上行只更新会话状态，不产生应答帧；mcp 无 payload 时也不应答。
+    #[tokio::test]
+    async fn iot_and_empty_mcp_uplink_are_silent() {
+        let state = AppState { config: cfg() };
+        let mut session = WsSession::new("dev");
+        let iot: ClientMessage = serde_json::from_str(
+            r#"{"type":"iot","descriptors":[{"name":"lamp","methods":{"set_power":{"description":"开关"}}}]}"#,
+        )
+        .unwrap();
+        assert!(handle_client_message(&iot, &mut session, &state)
+            .await
+            .is_empty());
+        assert_eq!(session.tool_specs().len(), 1);
+
+        let mcp: ClientMessage = serde_json::from_str(r#"{"type":"mcp"}"#).unwrap();
+        assert!(handle_client_message(&mcp, &mut session, &state)
+            .await
+            .is_empty());
     }
 }

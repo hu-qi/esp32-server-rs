@@ -15,6 +15,7 @@
 - **文本消息类型**：`hello|abort|listen|iot|mcp|server|ping`；`listen.state ∈ start|stop|detect`，`mode ∈ auto|manual|realtime`（缺省 auto）。
 - **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop）、`llm`（body.text 为 emoji）。
 - **二进制音频帧**：版本由 OTA 响应的 `websocket.version` 下发（1=裸 opus 无头；2=16B 头，`u16 version|u16 type|u32 reserved|u32 timestamp|u32 payload_size`；3=4B 头，`u8 type|u8 reserved|u16 payload_size`），设备按该值收发。**不得**按数据包首字节猜版本——v1 无头，猜不出。详见 `xz-protocol/src/binary.rs` 与设备端 `protocols/protocol.h`。
+- **设备工具链**：下行 `iot` 只允许 `{"type":"iot","commands":[{"name","method","parameters"?}]}`——`success` 是工具结果回填给 LLM 的内部字段、`payload` 是 mcp 的外层键，**都不得出现在 iot 下行帧**。设备 MCP 的 JSON-RPC id 固定为 `initialize=1` / `tools/list=2`（翻页复用 2 带 cursor）/ `tools/call>=3`；hello 未声明 `features.mcp` 时不得下发任何 mcp 报文。详见契约 G1–G8。
 
 改任何一个字段前，先确认 `docs/knowledge/02-xiaozhi-protocol-spec.md` 的依据；无法确认时提 Issue，不要猜。
 
