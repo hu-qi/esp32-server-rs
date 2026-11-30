@@ -16,6 +16,39 @@ use tower_http::trace::TraceLayer;
 pub mod ota;
 pub mod ws;
 
+/// 可选的原生 TLS（WSS）监听。只有编译 `tls-openssl` 特性时才存在。
+///
+/// 小鸿只支持 TLS1.2 + 纯 RSA（静态 RSA 套件），rustls 不实现这类套件，
+/// 所以 TLS 终结必须走 OpenSSL；未编译该特性而启用 TLS 会明确报错，
+/// 不会静默降级成明文。
+#[cfg(feature = "tls-openssl")]
+pub mod tls;
+
+/// 启动 WS 监听：`server.tls.enabled` 为真时走 WSS，否则保持明文（与改动前一致）。
+///
+/// 监听方式的判定集中在这里，`main.rs` 只负责组合，避免逻辑散落在二进制里。
+pub async fn serve_ws(
+    app: Router,
+    tls_cfg: &xz_core::config::TlsConfig,
+    addr: std::net::SocketAddr,
+) -> std::io::Result<()> {
+    #[cfg(feature = "tls-openssl")]
+    {
+        tls::serve_ws(app, tls_cfg, addr).await
+    }
+    #[cfg(not(feature = "tls-openssl"))]
+    {
+        if tls_cfg.enabled {
+            return Err(std::io::Error::other(
+                "server.tls.enabled=true 但本二进制未编译 tls-openssl 特性；\
+                 请重新编译或改用反向代理终结 TLS",
+            ));
+        }
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        axum::serve(listener, app).await
+    }
+}
+
 /// OTA 接口路径，GET/POST 均可（设备固件两个方法都用）。
 pub const OTA_PATH: &str = "/xiaozhi/ota/";
 /// WebSocket 接入路径。

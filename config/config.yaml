@@ -12,6 +12,18 @@ server:
     allowed_devices: []
   mqtt_gateway: null
   mqtt_signature_key: null
+  # 可选下发的固件升级信息。字段必须能过 xz-protocol 的 Firmware::validate：
+  # size 为正整数、sha256 恰 64 位十六进制，否则整段省略
+  # （小鸿遇到非法 firmware 字段会整包解析失败，连 websocket 都拿不到）。
+  firmware: null
+  # 可选的原生 TLS（WSS）监听。小鸿只支持 TLS1.2 + 纯 RSA（静态 RSA 套件），
+  # 详见 docs/deploy/xiaohong-tls.md；缺省关闭，保持既有明文监听。
+  tls:
+    enabled: false
+    cert: null           # PEM 证书链（必须含中间证书，设备只内嵌 3 根根 CA）
+    key: null            # PEM 私钥
+    min_version: "1.2"   # 只接受 1.2 / 1.3；不要只开 1.3
+    cipher_list: null    # 留空即用内置「静态 RSA + ECDHE」清单
 
 xiaozhi:
   type: hello

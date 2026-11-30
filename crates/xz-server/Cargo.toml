@@ -9,6 +9,13 @@ repository.workspace = true
 name = "xiaozhi-rs"
 path = "src/main.rs"
 
+[features]
+default = ["tls-openssl"]
+# 可选的原生 TLS（WSS）监听。小鸿要求 TLS1.2 + 纯 RSA（静态 RSA 套件），
+# rustls 不实现 `TLS_RSA_WITH_*`，只能用 OpenSSL。关闭该特性则保持纯明文监听，
+# 且不引入 OpenSSL 原生依赖（可用反向代理 nginx 终结 TLS）。
+tls-openssl = ["dep:openssl", "dep:tokio-openssl"]
+
 [dependencies]
 tokio.workspace = true
 axum = { version = "0.8", features = ["ws"] }
@@ -23,7 +30,11 @@ xz-protocol = { path = "../xz-protocol" }
 xz-provider = { path = "../xz-provider" }
 chrono = "0.4"
 serde_yaml = "0.9"
+openssl = { version = "0.10", optional = true }
+tokio-openssl = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# TLS 握手测试用自签名证书（运行时生成，仓库不含任何密钥材料）
+tempfile = "3"
 
