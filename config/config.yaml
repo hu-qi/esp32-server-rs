@@ -41,8 +41,10 @@ selected_module:
 VAD:
   SileroVAD:
     type: silero
-    # silero-vad 的 ONNX 模型（纯 Rust tract-onnx 推理），需预先放到该路径
-    model: models/silero_vad.onnx
+    # silero-vad 的 ONNX 模型（纯 Rust tract-onnx 推理），需预先放到该路径。
+    # 必须用固定 16k、无 If 控制流的导出：上游 src/silero_vad/data/silero_vad_16k_op15.onnx；
+    # 通用 silero_vad.onnx 含 If 分支，tract-onnx 无法建计划。
+    model: models/silero_vad_16k_op15.onnx
     threshold: 0.5
     sample_rate: 16000
 

@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use tract_onnx::prelude::tract_ndarray;
 use tract_onnx::prelude::*;
+use tract_onnx::tract_hir::infer::Factoid;
+use tract_onnx::tract_hir::internal::DimLike;
 use xz_core::config::ProviderEntry;
 use xz_core::{Error, Result};
 
@@ -205,8 +207,8 @@ impl Scorer for LazyOnnxScorer {
 enum Slot {
     /// 主输入：512 采样窗口（f32）。
     Frame,
-    /// 采样率标量（i64）。
-    SampleRate,
+    /// 采样率（i64），形状按模型签名（silero 导出多为标量）。
+    SampleRate { shape: Vec<usize> },
     /// 隐状态（v4 的 h/c，v5 的 state），按出现顺序存。
     State { index: usize },
 }
@@ -221,11 +223,75 @@ struct OnnxScorer {
 
 impl OnnxScorer {
     fn load(path: &Path, sample_rate: u32, window: usize) -> Result<Self> {
-        let model = tract_onnx::onnx()
+        let mut model = tract_onnx::onnx()
             .model_for_path(path)
-            .map_err(|e| model_err(path, e))?
-            .into_optimized()
             .map_err(|e| model_err(path, e))?;
+
+        // 上游通用导出（8k/16k 合一）用 `If` 在两种采样率间分支；tract-onnx 不支持控制流，
+        // 会在建计划阶段以晦涩的 "Translating node ... If" 失败。提前识别并给出可执行的替代。
+        if let Some(node) = model.nodes.iter().find(|n| n.op.name() == "If") {
+            return Err(Error::Provider {
+                provider: PROVIDER,
+                source: format!(
+                    "模型含控制流节点 '{}'，tract-onnx 不支持；请改用固定 16k 的 \
+                     silero_vad_16k_op15.onnx（上游 src/silero_vad/data/ 提供）",
+                    node.name
+                )
+                .into(),
+            });
+        }
+
+        // 上游 ONNX 导出把 batch/sequence 维度留成符号维度（如 `input: [batch, sequence]`、
+        // `state: [2, batch, 128]`）。我们按单连接、固定窗口推理，因此在优化前把所有输入钉成
+        // 具体形状：主输入 `[1, window]`，其余符号维度回退为 1（silero v4/v5 的 batch 维）。
+        let mut frame_index = None;
+        for ix in 0..model.inputs.len() {
+            let id = model.inputs[ix];
+            let node = model.node(id.node);
+            let fact = &node.outputs[id.slot].fact;
+            if fact.datum_type.concretize() == Some(DatumType::F32)
+                && (node.name == "input" || node.name.starts_with("input"))
+            {
+                frame_index = Some(ix);
+                break;
+            }
+        }
+        let frame_index = frame_index.ok_or_else(|| Error::Provider {
+            provider: PROVIDER,
+            source: "模型缺少 f32 音频输入（期望名为 input / input_1）".into(),
+        })?;
+
+        for ix in 0..model.inputs.len() {
+            let fact = model
+                .input_fact(ix)
+                .map_err(|e| model_err(path, e))?
+                .clone();
+            let datum = fact
+                .datum_type
+                .concretize()
+                .ok_or_else(|| Error::Provider {
+                    provider: PROVIDER,
+                    source: format!("输入 #{ix} 的数据类型是符号化的，无法建计划").into(),
+                })?;
+            let dims: TVec<TDim> = if ix == frame_index {
+                tvec![1usize.to_dim(), window.to_dim()]
+            } else {
+                fact.shape
+                    .dims()
+                    .map(|dim| {
+                        dim.concretize()
+                            .and_then(|d| d.to_usize().ok())
+                            .map(|d| d.to_dim())
+                            .unwrap_or_else(|| 1usize.to_dim())
+                    })
+                    .collect()
+            };
+            let shape = ShapeFact::from_iter(dims);
+            model = model
+                .with_input_fact(ix, datum.fact(shape).into())
+                .map_err(|e| model_err(path, e))?;
+        }
+        let model = model.into_optimized().map_err(|e| model_err(path, e))?;
 
         let mut slots = Vec::with_capacity(model.inputs.len());
         let mut states = Vec::new();
@@ -246,7 +312,9 @@ impl OnnxScorer {
                 })?
                 .to_vec();
             match fact.datum_type {
-                DatumType::I64 => slots.push(Slot::SampleRate),
+                DatumType::I64 => slots.push(Slot::SampleRate {
+                    shape: shape.clone(),
+                }),
                 DatumType::F32
                     if !frame_seen && (node.name == "input" || node.name.starts_with("input")) =>
                 {
@@ -309,13 +377,16 @@ impl Scorer for OnnxScorer {
                 .map_err(|e| self.err(format!("构造输入张量失败: {e}")))?
                 .into_tensor()
                 .into(),
-                Slot::SampleRate => tract_ndarray::ArrayD::<i64>::from_shape_vec(
-                    tract_ndarray::IxDyn(&[1]),
-                    vec![i64::from(self.sample_rate)],
-                )
-                .map_err(|e| self.err(format!("构造采样率张量失败: {e}")))?
-                .into_tensor()
-                .into(),
+                Slot::SampleRate { shape } => {
+                    let volume: usize = shape.iter().product();
+                    tract_ndarray::ArrayD::<i64>::from_shape_vec(
+                        tract_ndarray::IxDyn(shape),
+                        vec![i64::from(self.sample_rate); volume.max(1)],
+                    )
+                    .map_err(|e| self.err(format!("构造采样率张量失败: {e}")))?
+                    .into_tensor()
+                    .into()
+                }
                 Slot::State { index } => self.states[*index].clone().into(),
             };
             values.push(value);
@@ -374,6 +445,58 @@ fn model_err(path: &Path, e: impl std::fmt::Display) -> Error {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    /// 真实模型延迟基准（默认不跑，避免 CI 依赖模型文件）。
+    ///
+    /// 运行方式：
+    /// ```sh
+    /// SILERO_VAD_ONNX=/abs/path/silero_vad.onnx \
+    ///   cargo test -p xz-provider silero_latency_benchmark -- --ignored --nocapture
+    /// ```
+    /// 输出写入 `docs/knowledge/04-provider-system.md` 的「延迟实测」小节。
+    #[test]
+    #[ignore = "需要真实 silero_vad.onnx 与稳定的测量环境"]
+    fn silero_latency_benchmark() {
+        let Ok(path) = std::env::var("SILERO_VAD_ONNX") else {
+            eprintln!("跳过：未设置 SILERO_VAD_ONNX");
+            return;
+        };
+        let model_path = PathBuf::from(&path);
+        let model_bytes = std::fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
+
+        let mut vad = build(&entry(serde_json::json!({
+            "model": model_path.display().to_string(),
+            "sample_rate": 16_000,
+        })))
+        .expect("构造 VAD 失败");
+
+        let frame = [0i16; 512];
+        let first = Instant::now();
+        vad.push(&frame).expect("首帧推理失败");
+        let first_frame = first.elapsed();
+
+        const STEADY_WINDOWS: usize = 200;
+        let mut samples: Vec<Duration> = Vec::with_capacity(STEADY_WINDOWS);
+        for _ in 0..STEADY_WINDOWS {
+            let started = Instant::now();
+            vad.push(&frame).expect("稳态推理失败");
+            samples.push(started.elapsed());
+        }
+        samples.sort_unstable();
+        let p = |q: f64| samples[((samples.len() as f64 - 1.0) * q) as usize];
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "silero_vad.onnx model_bytes={model_bytes}\n\
+             首帧(load+optimize+首次推理): {:.3} ms\n\
+             稳态 per-window: p50={:.3} ms p99={:.3} ms max={:.3} ms (n={STEADY_WINDOWS}, window=32ms)",
+            ms(first_frame),
+            ms(p(0.50)),
+            ms(p(0.99)),
+            ms(*samples.last().unwrap()),
+        );
+    }
 
     fn entry(extra: serde_json::Value) -> ProviderEntry {
         ProviderEntry {
