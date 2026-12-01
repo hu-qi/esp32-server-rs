@@ -26,10 +26,20 @@ cargo test                      # 全部单元测试
 cargo run -- config/config.yaml # 启动（WS:8000 / HTTP:8003）
 ```
 
+容器一键部署（镜像 + compose + `/healthz` + TLS 反代）：
+
+```bash
+docker compose up -d --build    # 容器 healthy 即就绪
+curl -fsS http://127.0.0.1:8003/healthz   # {"status":"ok","version":"0.1.0","uptime_secs":N}
+```
+
+完整步骤（域名/证书、nginx|caddy 反代、`wss://` 下发、排错）见 [部署指南](docs/deploy/README.md)。
+
 冒烟验证：
 
 ```bash
 curl -H 'device-id: aa:bb:cc:dd:ee:ff' -H 'user-agent: xiaohong-ota/1.0' http://127.0.0.1:8003/xiaozhi/ota/
+tests/e2e/run.sh                # healthz + OTA GET/POST + WS 握手（对运行中实例）
 ```
 
 ## 当前进度
@@ -46,6 +56,7 @@ curl -H 'device-id: aa:bb:cc:dd:ee:ff' -H 'user-agent: xiaohong-ota/1.0' http://
 - [上游服务端架构](docs/knowledge/01-upstream-server-architecture.md)
 - [小智协议规格](docs/knowledge/02-xiaozhi-protocol-spec.md)
 - [小鸿设备接入](docs/knowledge/03-xiaohong-device-integration.md)
+- [部署指南（Docker Compose + TLS 反代）](docs/deploy/README.md)
 
 ## License
 

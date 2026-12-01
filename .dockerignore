@@ -1,0 +1,17 @@
+# 构建上下文只需要源码、清单与默认配置；其余一律不进镜像。
+target/
+.git/
+.github/
+.gitignore
+.git-askpass.sh
+.dockerignore
+Dockerfile
+compose.yml
+docs/
+tests/
+.skills/
+.project-info/
+.grape-workspace.json
+.env
+*.log
+Cargo.lock.bak

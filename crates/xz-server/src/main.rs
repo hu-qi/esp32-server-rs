@@ -1,7 +1,5 @@
 //! 服务入口。与上游 app.py 对齐：先加载配置、再起 HTTP(OTA) 与 WS 两类监听。
 
-use std::sync::Arc;
-
 use tracing::info;
 use xz_core::config::Config;
 
@@ -26,9 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_port = config.server.http_port;
     info!(port, http_port, config = %cfg_path, "xiaozhi-rs starting");
 
-    let state = AppState {
-        config: Arc::new(config),
-    };
+    let state = AppState::new(config);
 
     // 路由在 lib 中集中定义（测试复用同一套路由），这里只负责监听。
     // WS 与 http 分端口，与上游一致（ws_server 用 server.port，SimpleHttpServer 用 http_port）
