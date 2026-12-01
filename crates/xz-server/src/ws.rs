@@ -16,12 +16,11 @@ use tokio::time::{timeout, Duration};
 use tracing::{debug, info, warn};
 use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Features, Listen, ListenState, ServerMessage};
-use xz_protocol::mcp::MCP_TOOLS_CALL_ID_BASE;
 
 use crate::session::{
     spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, STOP_UPLINK_WINDOW,
 };
-use crate::tools::WsSession;
+use crate::tools::{SharedToolTable, WsSession};
 use crate::AppState;
 
 /// 缺 `device-id` 请求头时回给设备的文本。**逐字对齐上游** `core/websocket_server.py:99-102`：
@@ -279,6 +278,24 @@ pub async fn handle_ws(
 
 async fn session(mut socket: WebSocket, device_id: String, state: AppState, connected_at: Instant) {
     info!(device_id = %device_id, "device connected");
+    // 每连接一份工具表：接入层收设备上行、会话 actor 每轮注入工具并执行调用；
+    // 连接结束即销毁，不跨连接共享（Issue #5 边界）。
+    let tools = SharedToolTable::new(WsSession::new(device_id.clone()));
+    serve_connection(&mut socket, &device_id, &state, connected_at, &tools).await;
+    // 清在途工具调用：等待设备回执的会话 actor 立即按「连接已关闭」收尾，
+    // 不必空等 30s 工具超时。
+    tools.close().await;
+    info!(device_id = %device_id, "device disconnected");
+}
+
+/// 连接内的收发主循环；返回即表示连接结束（关闭、超限或空闲超时）。
+async fn serve_connection(
+    socket: &mut WebSocket,
+    device_id: &str,
+    state: &AppState,
+    connected_at: Instant,
+    tools: &SharedToolTable,
+) {
     let idle = Duration::from_secs(state.config.close_connection_no_voice_time);
     let abort = AbortToken::new();
     let mut command_tx: Option<mpsc::Sender<SessionCommand>> = None;
@@ -292,9 +309,6 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
     // 上行收尾窗口的强制力在 session actor（`STOP_UPLINK_WINDOW`）；
     // 这里用于接入层观测与迟到帧重新计时。
     let mut tail_deadline: Option<tokio::time::Instant> = None;
-    // 设备上报的 IoT/MCP 工具表：随连接创建/销毁，禁止跨会话共享。
-    let mut tools = WsSession::new(device_id.clone());
-
     loop {
         let out_fut = async {
             match output_rx.as_mut() {
@@ -349,7 +363,7 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
 
                         if let ClientMessage::Hello(h) = &parsed {
                             features = h.features.clone();
-                            tools.features = h.features.clone();
+                            tools.set_features(h.features.clone()).await;
                             let elapsed = connected_at.elapsed();
                             info!(
                                 device_id = %device_id,
@@ -412,17 +426,15 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
 
                         // 设备能力上报：iot 描述符与 mcp 回执都只更新本连接的工具表。
                         if let ClientMessage::Iot(uplink) = &parsed {
-                            tools.handle_iot_uplink(uplink);
+                            tools.handle_iot_uplink(uplink).await;
                             continue;
                         }
 
                         if let ClientMessage::Mcp(mcp) = &parsed {
                             match &mcp.payload {
                                 Some(payload) => {
-                                    for reply in tools.handle_mcp_message(payload) {
-                                        if !send_downlink(&mut socket, &device_id, reply, &features)
-                                            .await
-                                        {
+                                    for reply in tools.handle_mcp_message(payload).await {
+                                        if !send_downlink(socket, device_id, reply, &features).await {
                                             return;
                                         }
                                     }
@@ -432,7 +444,7 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                             continue;
                         }
 
-                        let reply = handle_client_message(&parsed, &state).await;
+                        let reply = handle_client_message(&parsed, state).await;
                         let Some(reply) = reply else { continue };
 
                         if let ServerMessage::Hello(hello) = &reply {
@@ -464,6 +476,7 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                                     params,
                                     version,
                                     hello.session_id.clone(),
+                                    tools.clone(),
                                     STOP_UPLINK_WINDOW,
                                     abort.clone(),
                                 );
@@ -471,23 +484,23 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                                 output_rx = Some(rx);
                                 session_id = Some(hello.session_id.clone());
                             }
-                            tools.session_id = Some(hello.session_id.clone());
+                            tools.set_session_id(hello.session_id.clone()).await;
                         }
 
                         if let Some(sid) = &session_id {
                             debug!(device_id = %device_id, session_id = %sid, "会话已建立");
                         }
                         let is_hello = matches!(&reply, ServerMessage::Hello(_));
-                        if !send_downlink(&mut socket, &device_id, reply, &features).await {
+                        if !send_downlink(socket, device_id, reply, &features).await {
                             return;
                         }
                         // 声明 features.mcp 的 ESP32：server hello 之后按上游顺序补发
                         // mcp initialize(id=1) 与 tools_list(id=2)；未声明 mcp 的设备
                         // （含小鸿）不得收到任何 mcp 报文。
                         if is_hello {
-                            tools.next_call_id = MCP_TOOLS_CALL_ID_BASE;
+                            tools.reset_tool_call_ids().await;
                             for frame in crate::tools::mcp_bootstrap_frames(&features) {
-                                if !send_downlink(&mut socket, &device_id, frame, &features).await {
+                                if !send_downlink(socket, device_id, frame, &features).await {
                                     return;
                                 }
                             }
@@ -597,7 +610,6 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
             }
         }
     }
-    info!(device_id = %device_id, "device disconnected");
 }
 
 /// 下发一条消息，统一走能力闸与发送尺寸闸。

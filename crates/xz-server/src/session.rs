@@ -9,15 +9,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use xz_core::audio::AudioParams;
 use xz_core::{Error, Result};
 use xz_protocol::binary::{AudioFrame, ProtocolVersion, TYPE_AUDIO};
 use xz_protocol::json::{ServerMessage, TextPayload, Tts, TtsState};
-use xz_provider::{LlmChunk, Message, ProviderBundle, Role};
+use xz_provider::{LlmChunk, Message, ProviderBundle, Role, ToolCall};
 
 use crate::text;
+use crate::tools::{SharedToolTable, ToolOutcome, TOOL_CALL_TIMEOUT};
 
 /// `listen stop` 之后的上行收尾窗口。小鸿固件在 VAD 段结束时发 `listen stop`，
 /// 但最后 1~2 帧二进制可能仍在途；服务端不能收到 stop 就立即关闭音频通道
@@ -25,6 +27,16 @@ use crate::text;
 pub const STOP_UPLINK_WINDOW: Duration = Duration::from_millis(200);
 
 const SYSTEM_PROMPT: &str = "你是一个简洁、友好的语音助手，回答尽量口语化且短。";
+
+/// 一轮对话内最多允许的工具调用往返次数。
+///
+/// LLM 可能反复要求调用工具（或对同一结果反复求解），没有上限会让会话卡在
+/// 「执行 → 回填 → 再执行」的循环里，设备侧看到的是长时间无下行。到上限后按
+/// 已产出的内容收尾（不再继续下一轮）。
+pub const MAX_TOOL_ROUNDS: usize = 4;
+
+/// 等待设备工具回执期间检查 `abort` 的间隔：设备 abort 时不必等满 30s 超时。
+const TOOL_ABORT_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -123,6 +135,10 @@ pub struct VoiceSession {
     asr: Box<dyn xz_provider::Asr>,
     llm: Box<dyn xz_provider::Llm>,
     tts: Box<dyn xz_provider::Tts>,
+    /// 本连接的工具表：每轮 LLM 请求前取 `ToolSpec`，工具调用经它执行（契约 H6/H7）。
+    tools: SharedToolTable,
+    /// 等待设备工具回执的超时（缺省 [`TOOL_CALL_TIMEOUT`]，即上游的 30s）。
+    tool_timeout: Duration,
     history: Vec<Message>,
     generation: u64,
     stop_window: Duration,
@@ -136,6 +152,7 @@ impl VoiceSession {
         audio_params: AudioParams,
         version: ProtocolVersion,
         session_id: String,
+        tools: SharedToolTable,
         stop_window: Duration,
     ) -> Self {
         Self {
@@ -148,12 +165,25 @@ impl VoiceSession {
             asr: providers.asr,
             llm: providers.llm,
             tts: providers.tts,
+            tools,
+            tool_timeout: TOOL_CALL_TIMEOUT,
             history: Vec::new(),
             generation: 0,
             stop_window,
             stop_window_deadline: None,
             timestamp_ms: 0,
         }
+    }
+
+    /// 覆盖工具回执超时（生产用缺省 30s，测试用小值以免等满整轮）。
+    pub fn with_tool_timeout(mut self, tool_timeout: Duration) -> Self {
+        self.tool_timeout = tool_timeout;
+        self
+    }
+
+    /// 本轮对话累积的历史（含 `assistant(tool_calls)` 与 `tool` 回填）。
+    pub fn history(&self) -> &[Message] {
+        &self.history
     }
 
     pub fn audio_params(&self) -> &AudioParams {
@@ -304,70 +334,117 @@ impl VoiceSession {
         .await?;
 
         self.history.push(Message::user(text));
-        let history = self.history.clone();
-        let mut stream = self.llm.stream(SYSTEM_PROMPT, &history, &[]).await?;
 
         let mut first_audio = true;
-        let mut assistant_text = String::new();
-        loop {
-            if token.is_aborted(generation) {
-                return Ok(());
-            }
-            let Some(chunk) = stream.next_chunk().await? else {
-                break;
-            };
-            match chunk {
-                LlmChunk::Text(sentence) => {
-                    if token.is_aborted(generation) {
-                        return Ok(());
-                    }
-                    if first_audio {
-                        self.state = next_state(self.state, SessionEvent::FirstAudio);
-                        self.emit(
-                            sink,
-                            generation,
-                            OutputPayload::Text(ServerMessage::Tts(Tts {
-                                state: TtsState::Start,
-                                text: None,
-                                session_id: Some(self.session_id.clone()),
-                            })),
-                        )
-                        .await?;
-                        first_audio = false;
-                    }
-                    self.emit(
-                        sink,
-                        generation,
-                        OutputPayload::Text(ServerMessage::Tts(Tts {
-                            state: TtsState::SentenceStart,
-                            // 上游 send_tts_message 对 text 一律 check_emoji（去全部 emoji 与换行），
-                            // 合成仍用原句，见 docs/knowledge/02 §9.10。
-                            text: Some(text::strip_emoji(&sentence)),
-                            session_id: Some(self.session_id.clone()),
-                        })),
-                    )
-                    .await?;
-                    let frames = self.tts.synthesize(&sentence, None).await?;
-                    for frame in frames {
+        // 最终回答的文本（最后一次 LLM 请求的产出），用于回填 assistant 历史。
+        let mut answer: Option<String> = None;
+        // 一轮用户输入可能触发多次 LLM 请求：LLM 要求调用设备工具时，服务端执行、
+        // 把结果回填历史，再让 LLM 基于结果继续生成（契约 H9，上游
+        // `intentHandler.py` 的「工具结果二次请求」等价路径）。
+        for round in 0..=MAX_TOOL_ROUNDS {
+            // 每轮重新取工具表：工具是设备 hello 后按连接上报的，可能在对话中途才到齐，
+            // 不能只在会话启动时快照一次（契约 H6）。
+            let tools = self.tools.tool_specs().await;
+            let history = self.history.clone();
+            let mut stream = self.llm.stream(SYSTEM_PROMPT, &history, &tools).await?;
+
+            let mut assistant_text = String::new();
+            let mut calls: Vec<ToolCall> = Vec::new();
+            loop {
+                if token.is_aborted(generation) {
+                    return Ok(());
+                }
+                let Some(chunk) = stream.next_chunk().await? else {
+                    break;
+                };
+                match chunk {
+                    LlmChunk::Text(sentence) => {
                         if token.is_aborted(generation) {
                             return Ok(());
+                        }
+                        if first_audio {
+                            self.state = next_state(self.state, SessionEvent::FirstAudio);
+                            self.emit(
+                                sink,
+                                generation,
+                                OutputPayload::Text(ServerMessage::Tts(Tts {
+                                    state: TtsState::Start,
+                                    text: None,
+                                    session_id: Some(self.session_id.clone()),
+                                })),
+                            )
+                            .await?;
+                            first_audio = false;
                         }
                         self.emit(
                             sink,
                             generation,
-                            OutputPayload::Audio(self.encode_audio(&frame)),
+                            OutputPayload::Text(ServerMessage::Tts(Tts {
+                                state: TtsState::SentenceStart,
+                                // 上游 send_tts_message 对 text 一律 check_emoji（去全部 emoji 与换行），
+                                // 合成仍用原句，见 docs/knowledge/02 §9.10。
+                                text: Some(text::strip_emoji(&sentence)),
+                                session_id: Some(self.session_id.clone()),
+                            })),
                         )
                         .await?;
-                        self.timestamp_ms = self
-                            .timestamp_ms
-                            .wrapping_add(self.audio_params.frame_duration);
+                        let frames = self.tts.synthesize(&sentence, None).await?;
+                        for frame in frames {
+                            if token.is_aborted(generation) {
+                                return Ok(());
+                            }
+                            self.emit(
+                                sink,
+                                generation,
+                                OutputPayload::Audio(self.encode_audio(&frame)),
+                            )
+                            .await?;
+                            self.timestamp_ms = self
+                                .timestamp_ms
+                                .wrapping_add(self.audio_params.frame_duration);
+                        }
+                        // `sentence_end` 服务端从不发送（docs/knowledge/02 §6、§9.10），
+                        // 仅设备/digital-human 客户端解析，Rust 服务端不得主动下发。
+                        assistant_text.push_str(&sentence);
                     }
-                    // `sentence_end` 服务端从不发送（docs/knowledge/02 §6、§9.10），
-                    // 仅设备/digital-human 客户端解析，Rust 服务端不得主动下发。
-                    assistant_text.push_str(&sentence);
+                    // 工具调用本身不是可播报内容：先执行并回填结果，再继续下一轮 LLM，
+                    // 由 LLM 决定还要不要再调用或直接回答（契约 H7/H8）。
+                    LlmChunk::ToolCall(call) => calls.push(call),
+                    LlmChunk::Done => break,
                 }
-                LlmChunk::ToolCall(_) => {}
-                LlmChunk::Done => break,
+            }
+
+            if calls.is_empty() {
+                answer = Some(assistant_text);
+                break;
+            }
+            if round == MAX_TOOL_ROUNDS {
+                warn!(
+                    rounds = MAX_TOOL_ROUNDS,
+                    calls = calls.len(),
+                    "工具调用往返次数达上限，按已产出的内容收尾"
+                );
+                break;
+            }
+
+            // assistant 轮次必须携带 tool_calls，否则紧随其后的 `role=tool` 消息没有
+            // 可对应的 id，OpenAI 兼容接口会 400（契约 H8、上游 message 组装语义）。
+            // 记录 push 前的长度，供 abort 时整体回滚。
+            let history_len = self.history.len();
+            self.history
+                .push(Message::assistant_tool_calls(assistant_text, calls.clone()));
+            for call in calls {
+                let Some(result) = self.execute_call(&call, token, sink).await? else {
+                    // abort 打断工具等待：同一 `assistant(tool_calls)` 里可能有多个 call，
+                    // 尚未回填的 id 会让历史出现「assistant(tool_calls) 无对应 tool 结果」，
+                    // OpenAI 兼容端点会在该连接下一轮请求按 tools 协议 400（契约 H8）。
+                    // 本轮整体作废，回滚到 push assistant 之前，避免遗留残缺序列；
+                    // 不伪造 `success:false` 的伪回填（契约 H7）。
+                    self.history.truncate(history_len);
+                    return Ok(());
+                };
+                self.history
+                    .push(Message::tool_result(call.id.clone(), result.to_string()));
             }
         }
 
@@ -387,9 +464,45 @@ impl VoiceSession {
         )
         .await?;
         self.history
-            .push(Message::new(Role::Assistant, assistant_text));
+            .push(Message::new(Role::Assistant, answer.unwrap_or_default()));
         self.state = next_state(self.state, SessionEvent::TurnDone);
         Ok(())
+    }
+
+    /// 执行一次 LLM 工具调用，返回回填给 LLM 的结果（`None` 表示期间收到 abort）。
+    ///
+    /// 未知工具由 `WsSession::execute_tool_call` 直接给出错误结果、`outbound` 为空
+    /// （契约 H7：绝不下发成功帧）；命中工具时下行帧经会话输出通道发往设备，
+    /// 本函数等待设备回执，超时按失败处理。
+    async fn execute_call(
+        &mut self,
+        call: &ToolCall,
+        token: &AbortToken,
+        sink: &mut dyn SessionSink,
+    ) -> Result<Option<Value>> {
+        let generation = self.generation;
+        let exec = self.tools.execute_tool_call(call).await;
+        for frame in exec.outbound {
+            self.emit(sink, generation, OutputPayload::Text(frame))
+                .await?;
+        }
+        match exec.outcome {
+            ToolOutcome::Ready(value) => Ok(Some(value)),
+            ToolOutcome::Waiting(pending) => {
+                let resolver = pending.resolve(self.tool_timeout);
+                tokio::pin!(resolver);
+                loop {
+                    tokio::select! {
+                        value = &mut resolver => return Ok(Some(value)),
+                        _ = tokio::time::sleep(TOOL_ABORT_POLL) => {
+                            if token.is_aborted(generation) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn encode_audio(&self, payload: &[u8]) -> Vec<u8> {
@@ -422,11 +535,15 @@ pub enum SessionCommand {
 }
 
 /// 启动一个会话 actor，返回命令发送端与输出接收端。
+///
+/// `tools` 是该连接的工具表句柄：接入层（`ws.rs`）收上行、会话 actor 取 `ToolSpec`
+/// 并执行 `ToolCall`，两者共享同一份、随连接销毁，不跨连接共享。
 pub fn spawn_session(
     providers: ProviderBundle,
     audio_params: AudioParams,
     version: ProtocolVersion,
     session_id: String,
+    tools: SharedToolTable,
     stop_window: Duration,
     token: AbortToken,
 ) -> (mpsc::Sender<SessionCommand>, mpsc::Receiver<SessionOutput>) {
@@ -434,8 +551,14 @@ pub fn spawn_session(
     let (out_tx, out_rx) = mpsc::channel::<SessionOutput>(128);
 
     tokio::spawn(async move {
-        let mut session =
-            VoiceSession::new(providers, audio_params, version, session_id, stop_window);
+        let mut session = VoiceSession::new(
+            providers,
+            audio_params,
+            version,
+            session_id,
+            tools,
+            stop_window,
+        );
         let mut sink = ChannelSink { tx: out_tx };
         loop {
             let deadline = session
@@ -521,6 +644,11 @@ mod tests {
         }
     }
 
+    /// 空工具表：设备尚未上报任何 `iot`/`mcp` 能力。
+    fn empty_tools() -> SharedToolTable {
+        SharedToolTable::new(crate::tools::WsSession::new("dev"))
+    }
+
     fn session(stop_window: Duration) -> VoiceSession {
         session_with(params(), ProtocolVersion::V2, stop_window)
     }
@@ -530,7 +658,14 @@ mod tests {
         version: ProtocolVersion,
         stop_window: Duration,
     ) -> VoiceSession {
-        VoiceSession::new(bundle(), params, version, "sess-1".into(), stop_window)
+        VoiceSession::new(
+            bundle(),
+            params,
+            version,
+            "sess-1".into(),
+            empty_tools(),
+            stop_window,
+        )
     }
 
     #[derive(Default)]
@@ -911,6 +1046,7 @@ mod tests {
             params(),
             ProtocolVersion::V2,
             "sess-1".into(),
+            empty_tools(),
             Duration::ZERO,
         )
     }
@@ -1062,6 +1198,7 @@ mod tests {
             params(),
             ProtocolVersion::V2,
             "sess-1".into(),
+            empty_tools(),
             Duration::from_millis(200),
         );
         let token = AbortToken::new();
@@ -1141,5 +1278,630 @@ mod tests {
         assert_eq!(parsed.kind, TYPE_AUDIO);
         assert_eq!(parsed.payload, payload);
         assert_eq!(encoded.len(), payload.len() + 4, "v3 头固定 4 字节");
+    }
+
+    // ---- 工具链闭环（契约 H9）：LLM 请求带 tools → 执行 → 回填 → 下一轮 ----
+
+    /// 一次 `Llm::stream` 的入参快照，用于断言「工具表真的进了 LLM 请求」。
+    #[derive(Debug, Clone)]
+    struct LlmRequest {
+        tools: Vec<xz_provider::ToolSpec>,
+        history: Vec<Message>,
+    }
+
+    /// 按脚本逐轮吐 chunk 的 LLM：第 n 次 `stream` 返回脚本的第 n 段。
+    struct ScriptedLlm {
+        requests: Arc<std::sync::Mutex<Vec<LlmRequest>>>,
+        script: Vec<Vec<LlmChunk>>,
+    }
+
+    #[async_trait]
+    impl xz_provider::Llm for ScriptedLlm {
+        async fn stream(
+            &mut self,
+            _system_prompt: &str,
+            history: &[Message],
+            tools: &[xz_provider::ToolSpec],
+        ) -> Result<Box<dyn xz_provider::LlmStream>> {
+            let index = {
+                let mut requests = self.requests.lock().expect("请求记录锁不可中毒");
+                requests.push(LlmRequest {
+                    tools: tools.to_vec(),
+                    history: history.to_vec(),
+                });
+                requests.len() - 1
+            };
+            let chunks = self.script.get(index).cloned().unwrap_or_default();
+            Ok(Box::new(ScriptedStream {
+                chunks: chunks.into(),
+            }))
+        }
+    }
+
+    struct ScriptedStream {
+        chunks: std::collections::VecDeque<LlmChunk>,
+    }
+
+    #[async_trait]
+    impl xz_provider::LlmStream for ScriptedStream {
+        async fn next_chunk(&mut self) -> Result<Option<LlmChunk>> {
+            Ok(Some(self.chunks.pop_front().unwrap_or(LlmChunk::Done)))
+        }
+    }
+
+    /// 等价 `ws.rs` 接入层：收集会话下行，并在看到工具下行帧时模拟设备回执。
+    struct DeviceSink {
+        tools: SharedToolTable,
+        outputs: Vec<SessionOutput>,
+        /// 设备是否回执（`false` 用于超时用例）。
+        reply: bool,
+    }
+
+    impl DeviceSink {
+        fn new(tools: SharedToolTable, reply: bool) -> Self {
+            Self {
+                tools,
+                outputs: Vec::new(),
+                reply,
+            }
+        }
+
+        fn tool_frames(&self) -> Vec<&ServerMessage> {
+            self.outputs
+                .iter()
+                .filter_map(|o| match &o.payload {
+                    OutputPayload::Text(m @ (ServerMessage::Iot(_) | ServerMessage::Mcp(_))) => {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl SessionSink for DeviceSink {
+        async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+            self.outputs.push(out.clone());
+            if !self.reply {
+                return Ok(());
+            }
+            match &out.payload {
+                // iot 命令：设备随后上报同名设备的 states（契约 H1/H7）。
+                OutputPayload::Text(ServerMessage::Iot(downlink)) => {
+                    for cmd in &downlink.commands {
+                        let mut state = serde_json::Map::new();
+                        if let Some(Value::Object(params)) = &cmd.parameters {
+                            state.extend(params.clone());
+                        }
+                        let uplink: xz_protocol::iot::IotUplink =
+                            serde_json::from_value(serde_json::json!({
+                                "states": [{"name": cmd.name, "state": state}]
+                            }))
+                            .expect("states 上行帧必须可解析");
+                        self.tools.handle_iot_uplink(&uplink).await;
+                    }
+                }
+                // mcp `tools/call`：设备用同一个 JSON-RPC id 回 result（契约 H4）。
+                OutputPayload::Text(ServerMessage::Mcp(mcp)) => {
+                    if let Some(payload) = &mcp.payload {
+                        if payload["method"] == "tools/call" {
+                            self.tools
+                                .handle_mcp_message(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": payload["id"],
+                                    "result": {"content": [{"type": "text", "text": "晴，26 度"}]}
+                                }))
+                                .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn bundle_with_llm(llm: impl xz_provider::Llm + 'static) -> ProviderBundle {
+        ProviderBundle {
+            codec: Box::new(PcmLeCodec),
+            vad: Box::new(EnergyVad::from_entry(&fixture_entry(
+                "VAD",
+                serde_json::json!({"silence_frames": 3}),
+            ))),
+            asr: Box::new(FixtureAsr::from_entry(&fixture_entry(
+                "ASR",
+                serde_json::json!({"text": "把音量调到60。"}),
+            ))),
+            llm: Box::new(llm),
+            tts: Box::new(FixtureTts::from_entry(&fixture_entry(
+                "TTS",
+                serde_json::json!({"frames_per_sentence": 1, "frame_size": 8}),
+            ))),
+        }
+    }
+
+    /// 设备上报一个 `speaker.set_volume` 能力（契约 H2/H6）。
+    async fn register_speaker(tools: &SharedToolTable) {
+        let uplink: xz_protocol::iot::IotUplink = serde_json::from_value(serde_json::json!({
+            "descriptors": [{
+                "name": "speaker",
+                "description": "扬声器",
+                "methods": {"set_volume": {
+                    "description": "设置音量",
+                    "parameters": {"volume": {"description": "0-100", "type": "number"}}
+                }}
+            }]
+        }))
+        .expect("能力描述必须可解析");
+        tools.handle_iot_uplink(&uplink).await;
+    }
+
+    fn tool_message(history: &[Message]) -> &Message {
+        history
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .unwrap_or_else(|| panic!("历史里必须有 tool 结果回填: {history:#?}"))
+    }
+
+    fn tool_result_json(message: &Message) -> Value {
+        serde_json::from_str(&message.content).expect("tool 结果必须是 JSON")
+    }
+
+    /// 契约 H9（验收第 1 条的可运行版）：LLM 请求确实带上设备工具表；`ToolCall`
+    /// 被真正执行（iot 下行帧经会话输出通道发给设备）；设备回执用 `Message::tool_result`
+    /// 回填历史，并据此继续下一轮生成。
+    #[tokio::test]
+    async fn turn_injects_device_tools_executes_call_and_backfills_result() {
+        let tools = empty_tools();
+        register_speaker(&tools).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![
+                vec![LlmChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "speaker_set_volume".into(),
+                    arguments: serde_json::json!({"volume": 60}),
+                })],
+                vec![LlmChunk::Text("已把音量调到 60。".into())],
+            ],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = DeviceSink::new(tools.clone(), true);
+
+        session
+            .run_turn("把音量调到60".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().expect("请求记录锁不可中毒");
+        assert_eq!(
+            requests.len(),
+            2,
+            "工具调用后必须再发起一轮 LLM 请求: {requests:#?}"
+        );
+
+        // ① 工具表真的进入了 LLM 请求（不是只存在于 WsSession 里）
+        let specs = &requests[0].tools;
+        assert_eq!(specs.len(), 1, "LLM 请求必须注入设备工具: {specs:#?}");
+        assert_eq!(specs[0].name, "speaker_set_volume");
+        assert_eq!(specs[0].description, "设置音量");
+        assert_eq!(
+            specs[0].parameters["properties"]["volume"]["type"], "number",
+            "参数必须转成 JSON Schema: {specs:#?}"
+        );
+        assert_eq!(
+            requests[0].history.last().map(|m| m.role),
+            Some(Role::User),
+            "首轮请求的历史以用户语句结尾"
+        );
+
+        // ② ToolCall 真的被执行：iot 下行帧经会话输出通道发出，且不含内部字段
+        let frames = sink.tool_frames();
+        assert_eq!(
+            frames.len(),
+            1,
+            "一次调用只下发一条 iot 命令帧: {frames:#?}"
+        );
+        assert_eq!(
+            serde_json::to_value(frames[0]).unwrap(),
+            serde_json::json!({
+                "type": "iot",
+                "commands": [{"name": "speaker", "method": "set_volume", "parameters": {"volume": 60}}]
+            })
+        );
+        let frame_json = serde_json::to_value(frames[0]).unwrap();
+        assert!(
+            frame_json.get("success").is_none(),
+            "iot 下行帧不得带 success"
+        );
+        assert!(
+            frame_json.get("payload").is_none(),
+            "iot 下行帧不得带 payload"
+        );
+
+        // ③ 设备回执被回填成 tool 消息，且与 assistant.tool_calls 的 id 一一对应
+        let history = &requests[1].history;
+        let assistant_pos = history
+            .iter()
+            .position(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .unwrap_or_else(|| panic!("历史里必须有带 tool_calls 的 assistant 轮次: {history:#?}"));
+        assert_eq!(history[assistant_pos].tool_calls[0].id, "call_1");
+        assert_eq!(
+            history[assistant_pos].tool_calls[0].name,
+            "speaker_set_volume"
+        );
+        let tool = &history[assistant_pos + 1];
+        assert_eq!(tool.role, Role::Tool, "assistant 之后必须紧跟 tool 结果");
+        assert_eq!(tool.tool_call_id.as_deref(), Some("call_1"));
+        let result = tool_result_json(tool);
+        assert_eq!(result["success"], true, "设备回执必须回填为成功: {result}");
+        assert_eq!(result["result"]["state"]["volume"], 60);
+
+        // ④ 闭环：第二轮的回答照常下发，并以 tts stop 收尾
+        assert!(
+            sink.outputs.iter().any(|o| matches!(
+                &o.payload,
+                OutputPayload::Text(ServerMessage::Tts(t))
+                    if t.state == TtsState::SentenceStart
+                        && t.text.as_deref() == Some("已把音量调到 60。")
+            )),
+            "工具结果回来后必须继续生成并下发第二轮文本"
+        );
+        assert!(matches!(
+            sink.outputs.last().map(|o| &o.payload),
+            Some(OutputPayload::Text(ServerMessage::Tts(t))) if t.state == TtsState::Stop
+        ));
+        assert_eq!(session.state, SessionState::Idle);
+    }
+
+    /// 契约 H7/H9：设备不回执（30s 量级超时）→ 按失败回填，轮次继续而不是静默成功或卡死。
+    #[tokio::test]
+    async fn tool_call_timeout_backfills_failure_and_turn_continues() {
+        let tools = empty_tools();
+        register_speaker(&tools).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![
+                vec![LlmChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "speaker_set_volume".into(),
+                    arguments: serde_json::json!({"volume": 60}),
+                })],
+                vec![LlmChunk::Text("设备没有响应。".into())],
+            ],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        )
+        .with_tool_timeout(Duration::from_millis(20));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        // 设备收到了命令但不回执
+        let mut sink = DeviceSink::new(tools.clone(), false);
+
+        session
+            .run_turn("把音量调到60".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        assert_eq!(sink.tool_frames().len(), 1, "命令仍然要下行给设备");
+        let requests = requests.lock().expect("请求记录锁不可中毒");
+        assert_eq!(requests.len(), 2, "超时后也必须继续下一轮: {requests:#?}");
+        let result = tool_result_json(tool_message(&requests[1].history));
+        assert_eq!(result["success"], false, "超时必须按失败回填: {result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("timeout"),
+            "错误必须可诊断: {result}"
+        );
+        assert!(
+            sink.outputs.iter().any(|o| matches!(
+                &o.payload,
+                OutputPayload::Text(ServerMessage::Tts(t))
+                    if t.state == TtsState::SentenceStart
+            )),
+            "超时后仍应继续生成回答"
+        );
+    }
+
+    /// 契约 H7/H9：未知工具不得下发任何 iot/mcp 帧，错误结果回填后继续下一轮。
+    #[tokio::test]
+    async fn unknown_tool_call_sends_no_downlink_and_backfills_error() {
+        let tools = empty_tools();
+        register_speaker(&tools).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![
+                vec![LlmChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "speaker_explode".into(),
+                    arguments: serde_json::json!({}),
+                })],
+                vec![LlmChunk::Text("没有这个工具。".into())],
+            ],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = DeviceSink::new(tools.clone(), true);
+
+        session
+            .run_turn("炸了扬声器".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        assert!(
+            sink.tool_frames().is_empty(),
+            "未知工具不得下发任何 iot/mcp 帧: {:#?}",
+            sink.tool_frames()
+        );
+        let requests = requests.lock().expect("请求记录锁不可中毒");
+        assert_eq!(requests.len(), 2);
+        let result = tool_result_json(tool_message(&requests[1].history));
+        assert_eq!(result["success"], false);
+        assert_eq!(result["error"], "unknown tool: speaker_explode");
+    }
+
+    /// 契约 H4/H9：mcp 工具同样走「tools/call 下行 → 设备 result → 回填 → 下一轮」。
+    #[tokio::test]
+    async fn mcp_tool_call_roundtrip_closes_the_loop() {
+        let tools = empty_tools();
+        tools
+            .handle_mcp_message(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": [{
+                    "name": "get_weather",
+                    "description": "查询天气",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"]
+                    }
+                }]}
+            }))
+            .await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![
+                vec![LlmChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "get_weather".into(),
+                    arguments: serde_json::json!({"city": "深圳"}),
+                })],
+                vec![LlmChunk::Text("深圳晴，26 度。".into())],
+            ],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = DeviceSink::new(tools.clone(), true);
+
+        session
+            .run_turn("深圳天气怎么样".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let frames = sink.tool_frames();
+        assert_eq!(frames.len(), 1);
+        let frame_json = serde_json::to_value(frames[0]).unwrap();
+        assert_eq!(frame_json["type"], "mcp");
+        // 契约 H4：tools/call 的 id 从 3 起自增，参数沿用设备上报的原始工具名
+        assert_eq!(frame_json["payload"]["id"], 3);
+        assert_eq!(frame_json["payload"]["method"], "tools/call");
+        assert_eq!(frame_json["payload"]["params"]["name"], "get_weather");
+        assert_eq!(frame_json["payload"]["params"]["arguments"]["city"], "深圳");
+
+        let requests = requests.lock().expect("请求记录锁不可中毒");
+        assert_eq!(requests[0].tools.len(), 1);
+        assert_eq!(requests[0].tools[0].name, "get_weather");
+        assert_eq!(requests.len(), 2);
+        let result = tool_result_json(tool_message(&requests[1].history));
+        assert_eq!(result["success"], true);
+        assert_eq!(result["result"]["content"][0]["text"], "晴，26 度");
+    }
+
+    /// abort 落在等待设备回执期间：立即结束本轮，不等满工具超时。
+    #[tokio::test]
+    async fn abort_while_waiting_for_tool_result_ends_the_turn() {
+        let tools = empty_tools();
+        register_speaker(&tools).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![vec![LlmChunk::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "speaker_set_volume".into(),
+                arguments: serde_json::json!({"volume": 60}),
+            })]],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        )
+        // 超时远大于断言窗口：若实现没有 abort 打断，这个用例会超时失败。
+        .with_tool_timeout(Duration::from_secs(30));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+
+        /// 看到 iot 下行帧就 abort（设备侧真实的「用户打断」时序）。
+        struct AbortOnToolSink {
+            token: AbortToken,
+        }
+        #[async_trait]
+        impl SessionSink for AbortOnToolSink {
+            async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+                if matches!(&out.payload, OutputPayload::Text(ServerMessage::Iot(_))) {
+                    self.token.abort();
+                }
+                Ok(())
+            }
+        }
+
+        let started = Instant::now();
+        let mut sink = AbortOnToolSink {
+            token: token.clone(),
+        };
+        session
+            .run_turn("把音量调到60".into(), &token, &mut sink)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "abort 必须打断工具等待，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            requests.lock().expect("请求记录锁不可中毒").len(),
+            1,
+            "abort 之后不得再发起 LLM 请求"
+        );
+        assert!(
+            session.history().iter().all(|m| m.role != Role::Tool),
+            "abort 期间拿不到结果，不得伪造 tool 回填"
+        );
+        // 契约 H8：abort 后历史不得残留无人回填的 assistant(tool_calls)，否则该连接
+        // 下一轮 LLM 请求会被 OpenAI 兼容端点按 tools 协议 400。回滚后以用户语句结尾。
+        let history = session.history();
+        assert!(
+            history.iter().all(|m| m.tool_calls.is_empty()),
+            "abort 后历史不得遗留 assistant(tool_calls): {history:#?}"
+        );
+        assert_eq!(
+            history.last().map(|m| m.role),
+            Some(Role::User),
+            "abort 回滚后历史应回到本轮用户语句: {history:#?}"
+        );
+    }
+
+    /// 契约 H8：一轮内有多个 call，首个已回填、第二个被 abort 打断时，也不得遗留
+    /// 未回填的 tool_call id——整轮回滚到 push assistant 之前。
+    #[tokio::test]
+    async fn abort_mid_multi_tool_round_leaves_no_dangling_tool_calls() {
+        let tools = empty_tools();
+        register_speaker(&tools).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![vec![
+                LlmChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "speaker_set_volume".into(),
+                    arguments: serde_json::json!({"volume": 60}),
+                }),
+                LlmChunk::ToolCall(ToolCall {
+                    id: "call_2".into(),
+                    name: "speaker_set_volume".into(),
+                    arguments: serde_json::json!({"volume": 30}),
+                }),
+            ]],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        )
+        .with_tool_timeout(Duration::from_secs(30));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+
+        /// 首个 iot 帧回执（让 call_1 完成），第二个 iot 帧上 abort（打断 call_2 等待）。
+        struct ReplyThenAbortOnSecondSink {
+            tools: SharedToolTable,
+            token: AbortToken,
+            iot_frames: usize,
+        }
+        #[async_trait]
+        impl SessionSink for ReplyThenAbortOnSecondSink {
+            async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+                if let OutputPayload::Text(ServerMessage::Iot(downlink)) = &out.payload {
+                    self.iot_frames += 1;
+                    if self.iot_frames >= 2 {
+                        self.token.abort();
+                        return Ok(());
+                    }
+                    for cmd in &downlink.commands {
+                        let mut state = serde_json::Map::new();
+                        if let Some(Value::Object(params)) = &cmd.parameters {
+                            state.extend(params.clone());
+                        }
+                        let uplink: xz_protocol::iot::IotUplink =
+                            serde_json::from_value(serde_json::json!({
+                                "states": [{"name": cmd.name, "state": state}]
+                            }))
+                            .expect("states 上行帧必须可解析");
+                        self.tools.handle_iot_uplink(&uplink).await;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut sink = ReplyThenAbortOnSecondSink {
+            tools: tools.clone(),
+            token: token.clone(),
+            iot_frames: 0,
+        };
+        session
+            .run_turn("把音量调到60".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let history = session.history();
+        assert!(
+            history.iter().all(|m| m.tool_calls.is_empty()),
+            "abort 后不得遗留未回填的 assistant(tool_calls): {history:#?}"
+        );
+        assert!(
+            history.iter().all(|m| m.role != Role::Tool),
+            "整轮回滚后不应留下孤立 tool 消息: {history:#?}"
+        );
+        assert_eq!(
+            history.last().map(|m| m.role),
+            Some(Role::User),
+            "回滚后历史应回到本轮用户语句: {history:#?}"
+        );
     }
 }
