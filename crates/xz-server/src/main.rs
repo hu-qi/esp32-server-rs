@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use xz_core::config::Config;
 
 use xz_server::{http_app, ws_app, AppState};
@@ -24,8 +24,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&cfg_path)?;
     let config: Config = serde_yaml::from_str(&raw)?;
 
-    // 启动即校验 selected_module：缺失或未知 provider 时明确报错退出，而不是等设备连上才失败。
-    xz_provider::build_session_providers(&config)?;
+    // 启动期构建一次 provider 校验配置：`selected_module` 指向不存在的名字、type 未注册、
+    // 模型/端点配置非法时立即失败（退出码 2），避免带着半可用 provider 对外服务。
+    if let Err(e) = xz_provider::build_session_providers(&config) {
+        error!(error = %e, config = %cfg_path, "provider 初始化失败，拒绝启动");
+        eprintln!("provider 初始化失败: {e}");
+        std::process::exit(2);
+    }
 
     let port = config.server.port;
     let http_port = config.server.http_port;

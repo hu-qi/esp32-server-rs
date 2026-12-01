@@ -245,7 +245,7 @@ impl VoiceSession {
             return Ok(());
         }
         let pcm = self.decoder.decode(frame.payload)?;
-        let (_speech, segment_end) = self.vad.push(&pcm);
+        let (_speech, segment_end) = self.vad.push(&pcm)?;
         let _ = self.asr.feed(&pcm).await?;
         // 收尾窗口内只接纳在途帧，不再发起新的一轮对话。
         if segment_end

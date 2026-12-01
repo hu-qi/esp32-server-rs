@@ -178,8 +178,8 @@ cargo fmt --all -- --check
 |---|---|---|
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
 | `xz-protocol` | 32 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头 |
-| `xz-provider` | 9 | provider 注册表、codec、fixture、selected_module 选择 |
-| `xz-server` | 70 | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/abort、TLS1.2 静态 RSA 与 TLS1.3 CHACHA20 正/反向握手（含 7 个 e2e WS 用例） |
+| `xz-provider` | 51（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS |
+| `xz-server` | 63（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、TLS1.2 静态 RSA / TLS1.3 CHACHA20 正反向握手 |
 
 维护者改动任一契约条目时的步骤：
 

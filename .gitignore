@@ -2,3 +2,5 @@
 Cargo.lock.bak
 *.log
 .env
+# 本地下载的模型文件（按 docs 04 / README 准备，不入库）
+models/
