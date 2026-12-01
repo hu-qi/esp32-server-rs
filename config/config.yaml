@@ -28,31 +28,50 @@ xiaozhi:
 
 close_connection_no_voice_time: 120
 
+# 本里程碑的语音链路用 fixture provider 跑通端到端（VAD/ASR/LLM/TTS 均为测试替身）。
+# 真实 sherpa-onnx / FunASR / edge-tts 由后续 Provider Issue 提供，届时把 type 换掉即可；
+# 未配置 selected_module 时服务端会在 hello 阶段明确报错并断开，不会静默降级。
 selected_module:
-  VAD: SileroVAD
-  ASR: FunASR
-  LLM: OpenAICompat
-  TTS: EdgeTTS
+  VAD: FixtureVAD
+  ASR: FixtureASR
+  LLM: FixtureLLM
+  TTS: FixtureTTS
   Memory: nomem
   Intent: function_call
 
 VAD:
-  SileroVAD:
-    type: silero
+  FixtureVAD:
+    type: fixture
+    threshold: 0.01
+    silence_frames: 3
 
 ASR:
-  FunASR:
-    type: fun_local
-    model_dir: models/SenseVoiceSmall
+  FixtureASR:
+    type: fixture
+    text: 你好，我是小鸿。
+    sample_rate: 16000
 
 LLM:
-  OpenAICompat:
-    type: openai_compat
-    base_url: https://api.openai.com/v1
-    api_key: ""
-    model: gpt-4o-mini
+  FixtureLLM:
+    type: fixture
+    chunks: ["你好，", "我是小智。"]
+
+# 可切换为真实 OpenAI 兼容 LLM：
+#  LLM: OpenAICompat
+#  OpenAICompat:
+#    type: openai_compat
+#    base_url: https://api.openai.com/v1
+#    api_key: ""
+#    model: gpt-4o-mini
 
 TTS:
-  EdgeTTS:
-    type: edge
-    voice: zh-CN-XiaoxiaoNeural
+  FixtureTTS:
+    type: fixture
+    frames_per_sentence: 2
+    frame_size: 8
+
+# 可切换为 edge-tts（当前为占位实现，见 Provider Issue）：
+#  TTS: EdgeTTS
+#  EdgeTTS:
+#    type: edge
+#    voice: zh-CN-XiaoxiaoNeural

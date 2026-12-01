@@ -4,9 +4,14 @@
 //! 再反射式实例化。Rust 没有反射，因此改为「注册表 + 构造器函数」：
 //! 每个 provider 模块用 `#[async_trait]` 实现 trait，并在 `registry` 里按 `type` 登记工厂。
 
+pub mod codec;
+pub mod factory;
+pub mod fixtures;
 pub mod llm;
 pub mod registry;
 pub mod tts;
+
+pub use factory::{build_session_providers, ProviderBundle};
 
 use async_trait::async_trait;
 use xz_core::Result;
