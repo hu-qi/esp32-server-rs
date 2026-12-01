@@ -15,7 +15,7 @@
 | 公网域名 | 如 `api.example.com`，A/AAAA 记录指向本机 | OTA 下发的 `websocket.url` 必须是设备可达地址 |
 | TLS 证书 | 与域名匹配的有效证书（Let's Encrypt 或商业证书） | 设备走 `wss://`，无证书则握手失败 |
 | 端口 | 80/443 对公网开放；8000/8003 **不必**对公网开放 | TLS 由反代终止，后端只被反代访问 |
-| TLS 版本 | **必须启用 TLS 1.2** | 小鸿固件 `ws_tls_protocol.c` 明确只支持 TLS 1.2，只开 1.3 会握手失败 |
+| TLS 版本 | **同时启用 TLS 1.2 与 1.3**；TLS1.3 不得裁掉 CHACHA20 | 小鸿按 OTA/WS URL 是否命中判据子串分流：命中（第一代 `tenclass`/`atomvoice`/`/xiaozhi/`，SE 仅 `atomvoice`）走 mbedTLS **TLS1.2 + 静态 RSA**；未命中走 mongoose 内建 **TLS1.3**（ClientHello 只发 `TLS_CHACHA20_POLY1305_SHA256`）。自建域名通常走后者。详见 `docs/knowledge/03-xiaohong-device-integration.md` §5.1 |
 | 主机资源 | ≥ 2 vCPU / 2 GB 内存（镜像限 1g） | Rust release 二进制 + 音频链路余量 |
 
 证书自动签发（certbot / caddy 自动 HTTPS）不在本仓库范围内，请按所选反代自行准备。
@@ -87,7 +87,10 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
-    # 小鸿只支持 TLS 1.2：这里必须同时保留 1.2，不能只写 1.3
+    # 小鸿两代固件按 URL 判据分流：命中判据走 TLS1.2 静态 RSA，未命中走 TLS1.3+CHACHA20。
+    # 因此同时保留 1.2/1.3；若设备 OTA URL 含 atomvoice（或第一代含 /xiaozhi/），
+    # 还需在 ssl_ciphers 中保留静态 RSA 套件（OpenSSL 名称如 AES128-GCM-SHA256/AES256-GCM-SHA384），
+    # 且 TLS1.3 的 CHACHA20 不得被裁掉。
     ssl_protocols       TLSv1.2 TLSv1.3;
 
     # OTA：设备上电第一个请求，GET/POST 都要放行
@@ -130,7 +133,9 @@ nginx -t && systemctl reload nginx
 ```caddyfile
 # /etc/caddy/Caddyfile
 api.example.com {
-    # Caddy 自动申请证书；tls 内协议默认含 TLS1.2 + 1.3
+    # Caddy 自动申请证书；tls 内协议默认含 TLS1.2 + 1.3。
+    # 注意：Caddy/Go 不支持静态 RSA 密钥交换，仅适用于 URL 未命中判据（走 TLS1.3）的小鸿；
+    # 若设备 OTA URL 含 atomvoice（或第一代含 /xiaozhi/），请改用 nginx + 静态 RSA 套件。
     handle /xiaozhi/v1/* {
         reverse_proxy 127.0.0.1:8000
     }
