@@ -19,7 +19,7 @@
 | A1 | **路径** `/xiaozhi/ota/`，**GET 与 POST 均可** | 上游 `ota_handler.py` 两种方法都注册；固件在不同路径上分别用 GET/POST。路由常量 `xz_server::OTA_PATH` | `xz_server::tests::ota_route_serves_get_and_post_without_mqtt_key` |
 | A2 | **请求头逐字段落位** | `Device-Id`（必带）→ `device_id`；`Client-Id` → `client_id`，缺省回退 `Device-Id`；`Activation-Version`（小鸿固定 `1`）；`User-Agent`（小鸿 `xiaohong-ota/1.0`）；`Accept-Language: zh-CN`（**设备会发、服务端不读取**，不参与分支也不影响响应）；可选 `Serial-Number`、`X-Tenant-Id`、`Firmware-Version`。见 `xz-server/src/ota.rs::request_headers` | `xz_server::ota::tests::parses_full_xiaohong_ota_header_set`、`xz_server::ota::tests::derives_device_headers_like_upstream` |
 | A3 | **`Client-Id` 不按 MAC 形状校验** | 小鸿在小智系后台派生 UUID v4 形状的 `Client-Id`（`ota.c:168-220`）；服务端必须原样接受，不得拒绝、不得被 `Device-Id` 覆盖 | `xz_server::ota::tests::uuid_client_id_is_accepted_verbatim` |
-| A4 | **`websocket.url` 生成规则** | 配置了 `server.websocket`（且不是占位符 `你的…`、非空）时原样下发；否则按请求 `Host` + `server.port` 拼 `ws://{host}:{port}/xiaozhi/v1/` | `xz_server::ota::tests::configured_websocket_wins_unless_placeholder` |
+| A4 | **`websocket.url` 生成规则** | 配置了 `server.websocket`（且不是占位符 `你的…`、非空）时原样下发；否则按请求 `Host` + `server.port` 拼地址，scheme 跟随 `server.tls.enabled`：启用时 `wss://{host}:{port}/xiaozhi/v1/`，缺省 `ws://…`（小鸿 `ws_tls` 拒绝明文） | `xz_server::ota::tests::configured_websocket_wins_unless_placeholder`、`xz_server::ota::tests::default_url_uses_wss_when_tls_is_enabled` |
 | A5 | **`server_time` 必须存在，且单位固定** | `{ timestamp: <Unix **毫秒**>, timezone_offset: <**分钟**，东八区 = 480> }`（上游 `ota_handler.py:224-227`：`time()*1000`、`时区小时*60`）。配置里 `server.timezone_offset: "+8"` 按小时解析并换算成分钟 | `xz_server::ota::tests::server_time_uses_milliseconds_and_minute_offset`、`xz_server::ota::tests::timezone_offset_is_converted_from_hours_to_minutes` |
 | A6 | **`firmware` 可选的强校验字段** | 存在 `firmware` 时：`version`/`url` 必填；`size` 为**正整数**、`sha256` 为 **64 位十六进制**。依据**仅第一代固件**（`xiaohong/src/ota/ota.c:568-602`，非法即整包失败）；SE 固件不解析该字段（`xiaohong-se/.../ota.c:603-613`），服务端按最严格一代校验。未配置固件时不得输出 `firmware` 键 | `xz_protocol::ota::tests::firmware_check_response_carries_positive_size_and_64_hex_sha256`、`xz_protocol::ota::tests::firmware_upgrade_section_shape` |
 | A7 | **未配置 MQTT 网关时不得出现 `mqtt` 键** | 出现 `mqtt` 会让设备按 MQTT 网关连接而失败。`mqtt` 仅在有网关配置时序列化（`skip_serializing_if = Option::is_none`） | `xz_protocol::ota::tests::empty_response_omits_absent_sections`、`xz_protocol::ota::tests::response_never_serializes_mqtt_without_gateway_config`、`xz_server::ota::tests::handle_ota_omits_mqtt_key_without_gateway`、`xz_server::tests::ota_route_serves_get_and_post_without_mqtt_key` |
@@ -90,7 +90,7 @@
 
 | ID | 契约 | 冻结内容 | 测试函数 |
 |---|---|---|---|
-| D8 | **`listen/stop` 后保留 ≥200ms 尾窗** | 设备 VAD 段结束才发 `listen/stop`，末个二进制帧可能迟到（`agent_task.c:878-901`）。`TailWindow` 记录末帧时刻：`listen/stop` 落在 `末帧 + 200ms` 内时给出剩余宽限，音频通道延后关闭；落在窗外则可立即结束。尾窗期间再有二进制帧到达则**重新计时**。运行时实现见 `ws.rs` 的 `TAIL_WINDOW`/`tail_deadline`，绿灯日志为 `尾窗到期，音频通道收尾完成` | `xz_server::ws::tests::tail_window_grace_after_last_binary_frame`、`xz_server::ws::tests::listen_stop_inside_tail_window_keeps_audio_open` |
+| D8 | **`listen/stop` 后保留 ≥200ms 尾窗** | 设备 VAD 段结束才发 `listen/stop`，末个二进制帧可能迟到（`agent_task.c:878-901`）。尾窗**从 `listen/stop` 当刻起算**：`deadline = stop + 200ms`，不因 stop 晚于末帧而缩短为 0；尾窗期间再有二进制帧到达则**从该帧重新计时**。不再以内嵌「末帧 + 200ms」为唯一基准（否则 stop 晚到即 grace=0、stop 当刻收尾）。运行时实现见 `ws.rs` 的 `TAIL_WINDOW`/`tail_deadline`，绿灯日志为 `尾窗到期，音频通道收尾完成` | `xz_server::ws::tests::tail_window_grace_after_last_binary_frame`、`xz_server::ws::tests::listen_stop_inside_tail_window_keeps_audio_open` |
 
 ---
 
@@ -117,7 +117,7 @@
 |---|---|---|---|
 | F1 | **`config.yaml` 兼容上游结构** | `server.{ip,port,http_port,websocket,timezone_offset}`、`xiaozhi.{type,version,transport,audio_params,websocket_protocol_version}`、`selected_module` + 同名 provider 节按名寻址。`websocket_protocol_version` 为小鸿兼容增项，缺省 1。仓库自带的 `config/config.yaml` 必须能被模型解析（防示例与模型漂移） | `xz_core::config::tests::parses_upstream_like_config`、`xz_core::config::tests::repository_sample_config_parses` |
 | F2 | **`server.firmware` 为可选固件配置** | `{version,url,size,sha256}`，缺省 `null`（不下发固件）。字段合法性由 A9 的 `Firmware::validate()` 把关，配置层不重复实现协议规则 | `xz_core::config::tests::firmware_config_is_optional_and_parsed_when_present` |
-| F3 | **`server.tls` 可选 WSS 监听，缺省关闭；按设备 URL 判据覆盖 TLS1.2 静态 RSA 与 TLS1.3(CHACHA20) 两条通路** | `{enabled,cert,key,min_version,cipher_list}`；缺省 `enabled=false` 保持明文监听。启用时 `cert`/`key` 必填、`min_version ∈ {1.2,1.3}`（缺省 1.2）。TLS 用 OpenSSL 终结（rustls 不实现静态 RSA 套件），内置 cipher list 同时含静态 RSA 与 ECDHE；未编译 `tls-openssl` 特性时启用 TLS 返回**明确错误**而非静默降级。部署说明见 `docs/deploy/xiaohong-tls.md` | `xz_core::config::tests::tls_is_disabled_by_default`、`xz_core::config::tests::tls_enabled_requires_cert_and_key`、`xz_server::tls::tests::default_cipher_list_covers_static_rsa_and_ecdhe`、`xz_server::tls::tests::build_acceptor_fails_loudly_on_missing_files`、`xz_server::tls::tests::acceptor_negotiates_tls12_with_static_rsa_only_client`、`xz_server::tls::tests::tls13_only_acceptor_rejects_tls12_client` |
+| F3 | **`server.tls` 可选 WSS 监听，缺省关闭；按设备 URL 判据覆盖 TLS1.2 静态 RSA 与 TLS1.3(CHACHA20) 两条通路** | `{enabled,cert,key,min_version,cipher_list}`；缺省 `enabled=false` 保持明文监听。启用时 `cert`/`key` 必填、`min_version ∈ {1.2,1.3}`（缺省 1.2）。TLS 用 OpenSSL 终结（rustls 不实现静态 RSA 套件）：内置 cipher list 只作用于 ≤TLS1.2 的静态 RSA/ECDHE 套件；TLS1.3 套件（含 CHACHA20）由 OpenSSL 默认 `ciphersuites` 决定，`cipher_list` 既裁不掉也补不了。未编译 `tls-openssl` 特性时启用 TLS 返回**明确错误**而非静默降级。部署说明见 `docs/deploy/xiaohong-tls.md` | `xz_core::config::tests::tls_is_disabled_by_default`、`xz_core::config::tests::tls_enabled_requires_cert_and_key`、`xz_server::tls::tests::default_cipher_list_covers_static_rsa_and_ecdhe`、`xz_server::tls::tests::build_acceptor_fails_loudly_on_missing_files`、`xz_server::tls::tests::acceptor_negotiates_tls12_with_static_rsa_only_client`、`xz_server::tls::tests::acceptor_negotiates_tls13_with_chacha20_only_client`、`xz_server::tls::tests::tls13_only_acceptor_rejects_tls12_client` |
 
 ---
 
@@ -196,9 +196,9 @@ cargo fmt --all -- --check
 | crate | 测试数 | 说明 |
 |---|---|---|
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
-| `xz-protocol` | 32 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头 |
-| `xz-provider` | 51（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS |
-| `xz-server` | 62（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、TLS1.2 静态 RSA / TLS1.3 CHACHA20 握手 |
+| `xz-protocol` | 42 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头、iot 上下行与 mcp JSON-RPC 构造 |
+| `xz-provider` | 60（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS、Message 工具回填序列化、SSE tool_call 解码 |
+| `xz-server` | 76（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、设备工具表与工具执行、TLS1.2 静态 RSA / TLS1.3 CHACHA20 正反向握手 |
 
 维护者改动任一契约条目时的步骤：
 

@@ -53,7 +53,7 @@ server:
     cert: /etc/xz/fullchain.pem   # PEM 证书链，必须含中间证书
     key: /etc/xz/privkey.pem      # PEM 私钥
     min_version: "1.2"            # 只接受 1.2 / 1.3；不要填 1.3
-    cipher_list: null             # 留空即用内置「静态 RSA + ECDHE」清单
+    cipher_list: null             # 只作用于 ≤TLS1.2；留空即用内置「静态 RSA + ECDHE」清单
 ```
 
 要点：
@@ -62,6 +62,8 @@ server:
 - 私钥与证书必须匹配，否则启动期 `check_private_key()` 直接报错（宁可不启动，也不起一个设备连不上的端口）；
 - 启用后 WS 端口即 WSS；OTA 端口（`http_port`）仍是 HTTP/HTTPS 由反代决定——**OTA 与 WSS 必须是同一个公网域名**，
   否则设备按 OTA 下发的 `websocket.url` 连另一台机器。
+- 未显式配置 `server.websocket` 时，OTA 会按 `server.tls.enabled` 自动下发 `wss://<host>:<port>/xiaozhi/v1/`；
+  若显式配置（例如域名与 OTA 主机不同），必须自己写成 `wss://<证书 SAN 域名>/xiaozhi/v1/`，否则小鸿 `ws_tls` 拒绝明文。
 
 内置监听默认包含的套件（顺序即优先级）：
 
@@ -72,6 +74,10 @@ AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA256:AES256-SHA256:AES128-SHA:AES25
 
 后半段（`AES*-SHA*`，无 `ECDHE` 前缀）就是**静态 RSA** 套件，是小鸿唯一能用的一组。
 自建 cipher list 时**不要删掉它们**，否则设备立刻无法握手。
+
+> 该清单只控制 **≤TLS1.2** 的套件。TLS1.3 的套件由 OpenSSL 默认 `ciphersuites` 决定
+> （默认含 `TLS_CHACHA20_POLY1305_SHA256`），`cipher_list` 既裁不掉也补不了；覆盖
+> 「TLS1.3 + CHACHA20」通路靠的是**不限制 TLS1.3 默认套件**，而非改写此清单。
 
 ## 4. 方案 B：nginx 反向代理终结 TLS
 

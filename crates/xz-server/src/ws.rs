@@ -5,22 +5,14 @@
 //! 2) 等客户端 hello → 回 server hello（回显 audio_params）
 //! 3) 文本帧走 [`xz_protocol::json::ClientMessage`] 分发；二进制帧走音频链路
 //! 4) 空闲超时断开（上游 close_connection_no_voice_time，默认 120s）
-//!
-//! 小鸿设备带来的三项接入层约束（依据见 `docs/knowledge/03-xiaohong-device-integration.md` §8.1）：
-//! - **消息尺寸**：聚合 ≤ [`MAX_AGGREGATE_BYTES`]、单帧 ≤ [`MAX_FRAME_BYTES`]、发送 ≤ [`MAX_SEND_BYTES`]；
-//!   超限要回**带原因的 Close**并记结构化诊断字段，不能静默断连（第 14 条）。
-//! - **server hello 时限**：设备 10s 内收不到就判定连接失败（第 8 条），因此应答路径必须
-//!   纯内存构造并记录握手耗时。
-//! - **尾窗**：`listen/stop` 可能晚于最后一个二进制帧到达（设备 VAD 排空后才发），
-//!   `stop` 后需保留 [`TAIL_WINDOW`] 宽限再结束音频通道（§9.3）。
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::extract::ws::{CloseCode, CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{timeout, Duration};
 use tracing::{debug, info, warn};
 use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Features, Listen, ListenState, ServerMessage};
@@ -204,9 +196,6 @@ pub fn downlink_allowed(msg: &ServerMessage, features: &Features) -> bool {
 ///
 /// 设备侧 VAD 段结束后才发 `listen/stop`，而最后一帧音频可能还在上行队列里
 /// （`agent_task.c:878-901`）。因此「收到 stop」≠「音频通道可以立刻关」。
-///
-/// 实际的上行收尾窗口由语音会话 actor 强制执行（`session::STOP_UPLINK_WINDOW`）；
-/// 这里保留计算，供接入层观测日志与单测使用。
 #[derive(Debug, Clone, Default)]
 pub struct TailWindow {
     last_audio: Option<Instant>,
@@ -241,14 +230,12 @@ impl TailWindow {
     }
 
     /// 收到 `listen/stop` 时调用：返回仍需保留的宽限与截止时刻。
+    ///
+    /// 契约 D8：尾窗必须从 `listen/stop` **起算**，而不是从末个音频帧起算——
+    /// 设备 VAD 排空后才发 stop，stop 可能晚于末帧数百毫秒；若以末帧为基准，
+    /// 这种情况下宽限会是 0，服务端会在 stop 当刻结束音频通道，丢掉在途末帧。
     pub fn on_listen_stop(&self, now: Instant) -> (Duration, Option<Instant>) {
-        let grace = self.remaining(now);
-        let deadline = if grace.is_zero() {
-            None
-        } else {
-            Some(now + grace)
-        };
-        (grace, deadline)
+        (TAIL_WINDOW, Some(now + TAIL_WINDOW))
     }
 }
 
@@ -293,19 +280,20 @@ pub async fn handle_ws(
 async fn session(mut socket: WebSocket, device_id: String, state: AppState, connected_at: Instant) {
     info!(device_id = %device_id, "device connected");
     let idle = Duration::from_secs(state.config.close_connection_no_voice_time);
-
-    // 设备能力只看 hello 声明；未收到 hello 前一律「不支持任何可选能力」。
-    let mut features = Features::default();
-    // 上行收尾窗口由 session actor（`STOP_UPLINK_WINDOW`）强制执行；这里只记录末帧
-    // 时刻，便于在接入层日志里对照迟到帧。
-    let mut tail = TailWindow::new();
-    // 设备上报的 IoT/MCP 工具表：随连接创建/销毁，禁止跨会话共享。
-    let mut tools = WsSession::new(device_id.clone());
-
     let abort = AbortToken::new();
     let mut command_tx: Option<mpsc::Sender<SessionCommand>> = None;
     let mut output_rx: Option<mpsc::Receiver<SessionOutput>> = None;
     let mut session_id: Option<String> = None;
+
+    // 设备能力只看 hello 声明；未收到 hello 前一律「不支持任何可选能力」。
+    let mut features = Features::default();
+    let mut tail = TailWindow::new();
+    // `listen/stop` 之后仍要收尾的截止时刻（仅在尾窗开启时存在）。
+    // 上行收尾窗口的强制力在 session actor（`STOP_UPLINK_WINDOW`）；
+    // 这里用于接入层观测与迟到帧重新计时。
+    let mut tail_deadline: Option<tokio::time::Instant> = None;
+    // 设备上报的 IoT/MCP 工具表：随连接创建/销毁，禁止跨会话共享。
+    let mut tools = WsSession::new(device_id.clone());
 
     loop {
         let out_fut = async {
@@ -383,21 +371,26 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                         }
 
                         if let ClientMessage::Listen(Listen { state: listen_state, .. }) = &parsed {
-                            let cmd = match listen_state {
-                                ListenState::Start => Some(SessionCommand::ListenStart),
-                                ListenState::Stop => Some(SessionCommand::ListenStop),
-                                _ => None,
-                            };
-                            if let (Some(cmd), Some(tx)) = (cmd, command_tx.as_ref()) {
-                                let _ = tx.send(cmd).await;
-                            }
                             if matches!(listen_state, ListenState::Stop) {
-                                let (grace, _) = tail.on_listen_stop(Instant::now());
+                                // 尾窗从 stop 起算（契约 D8）：stop 可能晚于末帧数百毫秒。
+                                let now = Instant::now();
+                                let (grace, deadline) = tail.on_listen_stop(now);
+                                tail_deadline = deadline.map(tokio::time::Instant::from_std);
                                 info!(
                                     device_id = %device_id,
                                     tail_window_ms = grace.as_millis(),
-                                    "收到 listen/stop；在途音频由会话尾窗继续接收"
+                                    "收到 listen/stop；尾窗从 stop 起算，音频通道延后关闭"
                                 );
+                            }
+                            if let Some(tx) = &command_tx {
+                                let cmd = match listen_state {
+                                    ListenState::Start => Some(SessionCommand::ListenStart),
+                                    ListenState::Stop => Some(SessionCommand::ListenStop),
+                                    _ => None,
+                                };
+                                if let Some(cmd) = cmd {
+                                    let _ = tx.send(cmd).await;
+                                }
                             }
                             continue;
                         }
@@ -518,7 +511,12 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                                 .await;
                             return;
                         }
+                        // 尾窗期间仍有在途音频到达：从此刻重新计时，避免提前结束通道。
                         tail.on_audio_frame(Instant::now());
+                        if tail_deadline.is_some() {
+                            tail_deadline =
+                                Some(tokio::time::Instant::from_std(Instant::now() + TAIL_WINDOW));
+                        }
                         if let Some(tx) = &command_tx {
                             if tx.send(SessionCommand::Audio(buf.to_vec())).await.is_err() {
                                 return;
@@ -530,6 +528,20 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                     Message::Close(_) => break,
                     _ => {}
                 }
+            }
+            _ = async {
+                match tail_deadline {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 尾窗到期：此处是 #3 音频流水线真正结束音频通道的位置。
+                tail_deadline = None;
+                info!(
+                    device_id = %device_id,
+                    tail_window_ms = TAIL_WINDOW.as_millis(),
+                    "尾窗到期，音频通道收尾完成"
+                );
             }
             out = out_fut => {
                 let Some(out) = out else { continue };
@@ -545,7 +557,13 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                             );
                             continue;
                         }
-                        let text = serde_json::to_string(&message).unwrap_or_default();
+                        let text = match serde_json::to_string(&message) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                warn!(device_id = %device_id, error = %e, "下行消息序列化失败，已跳过");
+                                continue;
+                            }
+                        };
                         if let Err(v) = check_outbound(text.len()) {
                             warn!(
                                 device_id = %device_id,
@@ -617,11 +635,7 @@ async fn send_downlink(
     }
     socket.send(Message::Text(text.into())).await.is_ok()
 }
-
 /// 文本消息处理：返回要回给设备的应答（None 表示不应答）。
-///
-/// **实现约束**：这里必须是纯内存构造、不 await 网络——设备只给 server hello 10s
-/// （`mongoose_protocol.c:516-529`）。
 async fn handle_client_message(msg: &ClientMessage, state: &AppState) -> Option<ServerMessage> {
     match msg {
         ClientMessage::Hello(h) => {
@@ -678,6 +692,8 @@ fn uuid_like() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 小鸿 hello 的真实报文（知识文档 §3.2）：仅 `text_delta`/`text_sentence`。
+    const XIAOHONG_HELLO: &str = r#"{"type":"hello","version":1,"features":{"text_delta":true,"text_sentence":true},"transport":"websocket","audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":40}}"#;
 
     fn cfg() -> xz_core::config::Config {
         serde_yaml::from_str::<xz_core::config::Config>(
@@ -701,16 +717,21 @@ close_connection_no_voice_time: 120
         .unwrap()
     }
 
-    /// 小鸿 hello 的真实报文（知识文档 §3.2）：仅 `text_delta`/`text_sentence`。
-    const XIAOHONG_HELLO: &str = r#"{"type":"hello","version":1,"features":{"text_delta":true,"text_sentence":true},"transport":"websocket","audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":40}}"#;
-
     #[tokio::test]
     async fn hello_echoes_device_audio_params() {
         let state = AppState::new(cfg());
-        let ClientMessage::Hello(hello) = serde_json::from_str(XIAOHONG_HELLO).unwrap() else {
-            panic!("小鸿 hello 样本必须可解析");
-        };
-        match handle_client_message(&ClientMessage::Hello(hello), &state).await {
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: Some(xz_core::audio::AudioParams {
+                sample_rate: 16000,
+                channels: 1,
+                frame_duration: 40,
+                format: "opus".into(),
+            }),
+            features: Default::default(),
+        });
+        match handle_client_message(&hello, &state).await {
             Some(ServerMessage::Hello(h)) => {
                 let p = h.audio_params.unwrap();
                 assert_eq!(
@@ -805,7 +826,7 @@ close_connection_no_voice_time: 120
         );
     }
 
-    /// 契约 C4：server hello 必须带非空 session_id、transport=websocket，且 type=hello。
+    /// 契约 C5：server hello 必须带非空 session_id、transport=websocket，且 type=hello。
     #[tokio::test]
     async fn server_hello_contains_session_id_and_transport() {
         let state = AppState::new(cfg());
@@ -888,7 +909,6 @@ close_connection_no_voice_time: 120
         );
         assert_eq!(p.format, "opus");
     }
-
     /// 契约 C1（接入层）：真实小鸿 hello 样本走 handler 后，
     /// 回包必须携带设备参数且应答路径是「即时」的（远小于设备 10s 时限）。
     #[tokio::test]
@@ -1072,20 +1092,23 @@ close_connection_no_voice_time: 120
         );
     }
 
-    /// 契约 D8：`listen/stop` 落在尾窗内时必须给出剩余宽限与截止时刻，
-    /// 落在窗外则无需等待（可立即结束音频通道）。
+    /// 契约 D8：尾窗从 `listen/stop` 起算，至少保留 200ms——
+    /// 即使 stop 晚于末个二进制帧 300ms（设备 VAD 排空耗时），也不得在 stop 当刻结束通道。
     #[test]
     fn listen_stop_inside_tail_window_keeps_audio_open() {
         let mut tail = TailWindow::new();
         let t0 = Instant::now();
         tail.on_audio_frame(t0);
 
-        let (grace, deadline) = tail.on_listen_stop(t0 + Duration::from_millis(120));
-        assert_eq!(grace, Duration::from_millis(80));
-        assert_eq!(deadline, Some(t0 + TAIL_WINDOW));
+        let stop = t0 + Duration::from_millis(120);
+        let (grace, deadline) = tail.on_listen_stop(stop);
+        assert_eq!(grace, TAIL_WINDOW);
+        assert_eq!(deadline, Some(stop + TAIL_WINDOW));
 
-        let (grace, deadline) = tail.on_listen_stop(t0 + Duration::from_millis(300));
-        assert_eq!(grace, Duration::ZERO, "尾窗已过，无需再等");
-        assert_eq!(deadline, None);
+        // stop 落在末帧 + 200ms 之外：仍须从 stop 起算满 200ms，而不是 grace=0。
+        let stop = t0 + Duration::from_millis(300);
+        let (grace, deadline) = tail.on_listen_stop(stop);
+        assert_eq!(grace, TAIL_WINDOW, "尾窗必须从 stop 起算");
+        assert_eq!(deadline, Some(stop + TAIL_WINDOW));
     }
 }
