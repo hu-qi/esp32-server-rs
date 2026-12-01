@@ -16,10 +16,12 @@ use tokio::time::{timeout, Duration};
 use tracing::{debug, info, warn};
 use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Features, Listen, ListenState, ServerMessage};
+use xz_protocol::mcp::MCP_TOOLS_CALL_ID_BASE;
 
 use crate::session::{
     spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, STOP_UPLINK_WINDOW,
 };
+use crate::tools::WsSession;
 use crate::AppState;
 
 /// 缺 `device-id` 请求头时回给设备的文本。**逐字对齐上游** `core/websocket_server.py:99-102`：
@@ -287,7 +289,11 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
     let mut features = Features::default();
     let mut tail = TailWindow::new();
     // `listen/stop` 之后仍要收尾的截止时刻（仅在尾窗开启时存在）。
+    // 上行收尾窗口的强制力在 session actor（`STOP_UPLINK_WINDOW`）；
+    // 这里用于接入层观测与迟到帧重新计时。
     let mut tail_deadline: Option<tokio::time::Instant> = None;
+    // 设备上报的 IoT/MCP 工具表：随连接创建/销毁，禁止跨会话共享。
+    let mut tools = WsSession::new(device_id.clone());
 
     loop {
         let out_fut = async {
@@ -343,6 +349,7 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
 
                         if let ClientMessage::Hello(h) = &parsed {
                             features = h.features.clone();
+                            tools.features = h.features.clone();
                             let elapsed = connected_at.elapsed();
                             info!(
                                 device_id = %device_id,
@@ -403,6 +410,28 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                             continue;
                         }
 
+                        // 设备能力上报：iot 描述符与 mcp 回执都只更新本连接的工具表。
+                        if let ClientMessage::Iot(uplink) = &parsed {
+                            tools.handle_iot_uplink(uplink);
+                            continue;
+                        }
+
+                        if let ClientMessage::Mcp(mcp) = &parsed {
+                            match &mcp.payload {
+                                Some(payload) => {
+                                    for reply in tools.handle_mcp_message(payload) {
+                                        if !send_downlink(&mut socket, &device_id, reply, &features)
+                                            .await
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                                None => warn!(device_id = %device_id, "mcp 帧缺 payload，忽略"),
+                            }
+                            continue;
+                        }
+
                         let reply = handle_client_message(&parsed, &state).await;
                         let Some(reply) = reply else { continue };
 
@@ -442,13 +471,26 @@ async fn session(mut socket: WebSocket, device_id: String, state: AppState, conn
                                 output_rx = Some(rx);
                                 session_id = Some(hello.session_id.clone());
                             }
+                            tools.session_id = Some(hello.session_id.clone());
                         }
 
                         if let Some(sid) = &session_id {
                             debug!(device_id = %device_id, session_id = %sid, "会话已建立");
                         }
+                        let is_hello = matches!(&reply, ServerMessage::Hello(_));
                         if !send_downlink(&mut socket, &device_id, reply, &features).await {
                             return;
+                        }
+                        // 声明 features.mcp 的 ESP32：server hello 之后按上游顺序补发
+                        // mcp initialize(id=1) 与 tools_list(id=2)；未声明 mcp 的设备
+                        // （含小鸿）不得收到任何 mcp 报文。
+                        if is_hello {
+                            tools.next_call_id = MCP_TOOLS_CALL_ID_BASE;
+                            for frame in crate::tools::mcp_bootstrap_frames(&features) {
+                                if !send_downlink(&mut socket, &device_id, frame, &features).await {
+                                    return;
+                                }
+                            }
                         }
                     }
                     Message::Binary(buf) => {

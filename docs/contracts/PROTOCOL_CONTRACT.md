@@ -137,6 +137,25 @@ provider 能力边界在 `xz-provider`，协议编解码复用 `xz-protocol`。
 | G7 | **WAV/Opus 最小链路** | 1 个 16kHz/16bit/单声道 WAV 样本可驱动「帧进 → VAD 切句 → ASR 文本 → LLM 分片 → TTS 音频帧」；当前 VAD/ASR/TTS 为 fixture，真实实现另立 Provider Issue | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
 | G8 | **listen stop 收尾** | `Listening` 态收到 `listen stop` 必须立即 `asr.finish()` 并驱动一轮 LLM/TTS（不依赖服务端 VAD 句尾）；随后保留 ≥200ms 上行收尾窗口，窗口内继续喂 VAD/ASR 接纳在途帧，到期回 Idle（`docs/knowledge/02 §9.7`、`03 §8.1/§9.3`；设备依据 `agent_task.c:878-901`） | `xz_server::session::tests::listen_stop_finalizes_asr_and_drives_turn_without_vad_end`、`xz_server::session::tests::inflight_frames_within_stop_window_are_fed_to_asr`、`xz_server::session::tests::default_stop_window_is_at_least_200ms` |
 
+## H. 设备工具链（iot / mcp）
+
+设备自己声明能力，服务端据此生成 LLM 工具并回填结果。**下行 iot 以 `commands` 为准**：`success` 只作为工具结果回填给 LLM 的内部字段，`payload` 是 mcp 的外层键，二者都不得出现在 iot 下行帧里（上游 `core/providers/tools/device_iot/iot_executor.py:111-136`、`mcp_handler.py:148-203`）。
+
+| ID | 契约 | 冻结内容 | 测试函数 |
+|---|---|---|---|
+| H1 | **下行 iot 帧形状** | `{"type":"iot","commands":[{"name","method","parameters"?}]}`；`parameters` 为空对象/非对象时省略该键；序列化只允许一个 `type` 键 | `xz_protocol::iot::tests::iot_downlink_roundtrip_preserves_commands_and_omits_absent_parameters`、`xz_server::tools::tests::iot_tool_call_dispatches_command_and_resolves_on_states` |
+| H2 | **上行 iot 解析** | `descriptors` 接受数组与对象两种形状（对象键名作 name 兜底）；`properties` 缺省时由方法参数反推；`states` 值类型与声明类型不符时 warn + 跳过，不得写入状态 | `xz_protocol::iot::tests::parses_device_descriptors_as_array`、`xz_protocol::iot::tests::derives_properties_from_method_parameters`、`xz_server::tools::tests::mismatched_state_type_is_skipped` |
+| H3 | **上行 iot 可 round-trip** | `{"type":"iot",…}` 解析为 `IotUplink` 再序列化，字段与设备原始报文一致（契约 C1/D1 不回归） | `xz_protocol::iot::tests::uplink_iot_roundtrip_keeps_descriptors_and_states` |
+| H4 | **mcp JSON-RPC 常量** | `initialize` 的 `id=1`、`protocolVersion=2024-11-05`、`clientInfo=XiaozhiClient/1.0.0`；`tools/list` 固定 `id=2`，翻页复用 id 并带 `params.cursor`；`tools/call` 的 id 从 **3** 起自增；外层 `{"type":"mcp","payload":<JSON-RPC>}` | `xz_protocol::mcp::tests::initialize_matches_upstream_sample`、`xz_protocol::mcp::tests::tools_list_omits_empty_params_and_pagination_adds_cursor`、`xz_protocol::mcp::tests::tools_call_starts_at_id_three_and_keeps_original_name`、`xz_server::tools::tests::mcp_tool_call_uses_id_three_and_resolves_result` |
+| H5 | **未声明 `features.mcp` 不发 mcp 报文** | hello 上报 `features.mcp=false`（小鸿固件即如此）时只回 server hello；`true` 时按序一次下发 server hello → `initialize`(id=1) → `tools/list`(id=2) | `xz_server::tools::tests::mcp_bootstrap_frames_is_empty_without_mcp_feature`、`xz_server::tools::tests::mcp_bootstrap_frames_sends_initialize_then_tools_list` |
+| H6 | **能力 → ToolSpec** | 每个 descriptor 的每个 method 生成 1 个 `ToolSpec`，工具名为「device_method」清洗后的合法 function name，参数转 JSON Schema object；同名冲突追加 `_2` 后缀且路由不互相覆盖 | `xz_server::tools::tests::two_declared_capabilities_generate_two_tool_specs`、`xz_server::tools::tests::duplicate_tool_names_get_suffix_and_stay_routed` |
+| H7 | **白名单与失败语义** | 只执行设备声明过的工具；未知工具立即返回 `{"success":false,"error":"unknown tool: …"}` 且 **outbound 为空**（不得下发成功帧）；等待设备回执超时按失败处理，不得静默成功 | `xz_server::tools::tests::unknown_tool_call_returns_error_without_outbound_frames`、`xz_server::tools::tests::iot_tool_call_times_out_as_failure`、`xz_server::tools::tests::mcp_error_response_resolves_as_failure` |
+| H8 | **工具结果回填格式** | `Message` 携带 `tool_call_id`（role=tool）与 `tool_calls`（role=assistant）；OpenAI 兼容序列化中 `role=tool` 输出 `tool_call_id`，assistant 的 `function.arguments` 必须是 **JSON 字符串**；SSE `delta.tool_calls` 跨 chunk 拼接后产出 `LlmChunk::ToolCall` | `xz_provider::tests::tool_message_serializes_tool_call_id`、`xz_provider::tests::assistant_message_serializes_tool_calls_with_string_arguments`、`xz_provider::llm::sse::tests::accumulates_tool_call_arguments_across_events` |
+
+> 与 Issue #5 原描述的偏差（已记录在 PR）：原文写「下行 iot 按上游字段回执（`type`、`payload`、`success`）」；按协议基线，`success`/`payload` 不属于 iot 下行帧，实现以下行 `commands` 为准。
+
+---
+
 ## 验证方式（CI 门禁）
 
 ```bash
@@ -177,9 +196,9 @@ cargo fmt --all -- --check
 | crate | 测试数 | 说明 |
 |---|---|---|
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
-| `xz-protocol` | 32 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头 |
-| `xz-provider` | 51（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS |
-| `xz-server` | 64（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、TLS1.2 静态 RSA / TLS1.3 CHACHA20 正反向握手 |
+| `xz-protocol` | 42 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头、iot 上下行与 mcp JSON-RPC 构造 |
+| `xz-provider` | 60（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS、Message 工具回填序列化、SSE tool_call 解码 |
+| `xz-server` | 76（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、设备工具表与工具执行、TLS1.2 静态 RSA / TLS1.3 CHACHA20 正反向握手 |
 
 维护者改动任一契约条目时的步骤：
 

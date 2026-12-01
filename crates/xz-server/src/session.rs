@@ -303,10 +303,7 @@ impl VoiceSession {
         )
         .await?;
 
-        self.history.push(Message {
-            role: Role::User,
-            content: text,
-        });
+        self.history.push(Message::user(text));
         let history = self.history.clone();
         let mut stream = self.llm.stream(SYSTEM_PROMPT, &history, &[]).await?;
 
@@ -389,10 +386,8 @@ impl VoiceSession {
             })),
         )
         .await?;
-        self.history.push(Message {
-            role: Role::Assistant,
-            content: assistant_text,
-        });
+        self.history
+            .push(Message::new(Role::Assistant, assistant_text));
         self.state = next_state(self.state, SessionEvent::TurnDone);
         Ok(())
     }
