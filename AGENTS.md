@@ -15,7 +15,8 @@
 - **文本消息类型**：`hello|abort|listen|iot|mcp|server|ping`；`listen.state ∈ start|stop|detect`，`mode ∈ auto|manual|realtime`（缺省 auto）。
 - **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop；**服务端只下发 start/sentence_start/stop，不下发 sentence_end**，见 `docs/knowledge/02` §9.10）、`llm`（body.text 为 emoji）。
 - **二进制音频帧**：版本由 OTA 响应的 `websocket.version` 下发（1=裸 opus 无头；2=16B 头，`u16 version|u16 type|u32 reserved|u32 timestamp|u32 payload_size`；3=4B 头，`u8 type|u8 reserved|u16 payload_size`），设备按该值收发。**不得**按数据包首字节猜版本——v1 无头，猜不出。详见 `xz-protocol/src/binary.rs` 与设备端 `protocols/protocol.h`。
-- **设备工具链**：下行 `iot` 只允许 `{"type":"iot","commands":[{"name","method","parameters"?}]}`——`success` 是工具结果回填给 LLM 的内部字段、`payload` 是 mcp 的外层键，**都不得出现在 iot 下行帧**。设备 MCP 的 JSON-RPC id 固定为 `initialize=1` / `tools/list=2`（翻页复用 2 带 cursor）/ `tools/call>=3`；hello 未声明 `features.mcp` 时不得下发任何 mcp 报文。详见契约 H1–H8。
+- **MQTT 网关帧**：连接带查询参数 `?from=mqtt_gateway` 时（**模式只由该参数决定，不得嗅探报文**）改用独立 16B 头：`[0]=1 type | [1]=0 保留 | [2:4] payload_len | [4:8] sequence | [8:12] timestamp_ms%2^32 | [12:16] opus_len(=payload_len)`（大端，payload 自 16 起）；上行只读 `[8:12]`、音频取 `[16..]` 到结尾，`len<16` 回退裸 opus。该布局与 §E 的 v2 头是两套格式，不得互相替代。详见契约 I1–I6。
+- **设备工具链**：下行 `iot` 只允许 `{"type":"iot","commands":[{"name","method","parameters"?}]}`——`success` 是工具结果回填给 LLM 的内部字段、`payload` 是 mcp 的外层键，**都不得出现在 iot 下行帧**。设备 MCP 的 JSON-RPC id 固定为 `initialize=1` / `tools/list=2`（翻页复用 2 带 cursor）/ `tools/call>=3`；hello 未声明 `features.mcp` 时不得下发任何 mcp 报文。详见契约 H1–H9。
 - **OTA `firmware` 强校验**：下发 `firmware` 时 `size` 必须为正整数、`sha256` 必须恰 64 位十六进制，否则设备**整包解析失败**（连 `websocket` 都拿不到）；非法时整段省略，绝不下发。
 - **WS 消息尺寸上限（按设备能力分层）**：入站文本（分片聚合后）未声明 `mcp` 的设备（含小鸿）≤2048B，声明 `mcp` 的 ESP32 ≤8192B（覆盖固件 `tools/list` 的 8000B 上限）；入站二进制单帧 ≤4096B、出站 ≤8192B；超限回**带原因的 Close(1009)**并记 `kind/len/limit` 日志，不得静默断连、不得下发超限 payload。
 - **能力只看设备 `features`**：设备未声明 `mcp`/`aec` 就不得下发对应能力（小鸿只声明 `text_delta`/`text_sentence`）。

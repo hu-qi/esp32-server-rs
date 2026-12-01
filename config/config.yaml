@@ -10,8 +10,11 @@ server:
   auth:
     enabled: false
     allowed_devices: []
-  mqtt_gateway: null
-  mqtt_signature_key: null
+  # MQTT 网关接入（可选）。mqtt_gateway 非空时，OTA 只下发 mqtt 段（与 websocket
+  # 二选一）；网关经 WS 以 ?from=mqtt_gateway 接入，音频走 16B 网关头。
+  # 为空时行为与未配置网关完全一致（响应不含 mqtt 键）。
+  mqtt_gateway: null        # 网关 MQTT 端点，原样下发给设备（如 mqtt.example.com:1883）
+  mqtt_signature_key: null  # 网关凭据签名 key；为空时 OTA 的 mqtt.password 下发空串
   # 可选下发的固件升级信息。字段必须能过 xz-protocol 的 Firmware::validate：
   # size 为正整数、sha256 恰 64 位十六进制，否则整段省略
   # （小鸿遇到非法 firmware 字段会整包解析失败，连 websocket 都拿不到）。

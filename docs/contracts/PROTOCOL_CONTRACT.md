@@ -157,6 +157,23 @@ provider 能力边界在 `xz-provider`，协议编解码复用 `xz-protocol`。
 
 ---
 
+## I. MQTT 网关接入与 16B 音频头
+
+网关作为 WS 客户端连接 `/xiaozhi/v1/?from=mqtt_gateway`；服务端据此标记连接，并在音频路径上改用 16B 头，OTA 在配置 `server.mqtt_gateway` 时下发 `mqtt` 段。依据：知识文档 §5.4/§7、上游 `core/connection.py:226-230,375-415`、`core/api/ota_handler.py:235-280`、`core/handle/sendAudioHandle.py:82-114`。
+
+> **与 §E 的关系**：网关 16B 头与 E2 的 v2 头是两套布局（网关头字节 0 为 `type=1`，v2 头字节 0..2 为 `u16 version=2`），**不得互相替代**；E1–E6 的 v1/v2/v3 语义不受本节影响。
+
+| ID | 契约 | 冻结内容 / 依据 | 测试函数 |
+|---|---|---|---|
+| I1 | **网关分支 OTA 下发 `mqtt` 段且与 `websocket` 二选一** | `server.mqtt_gateway` 非空时只下发 `mqtt{endpoint,client_id,username,password,publish_topic,subscribe_topic}`，**不下发 `websocket`**；未配置时维持既有 `websocket` 分支（A4/A8 仅适用于该分支，A7 不回归）。endpoint 原样 | `xz_server::ota::tests::handle_ota_emits_gateway_section_with_golden_fields` |
+| I2 | **网关模式只由查询参数 `from=mqtt_gateway` 决定** | 查询串须精确命中 `from=mqtt_gateway`（`&` 分隔的完整键值对），其它取值按普通连接处理；**禁止按报文首字节嗅探**，握手/hello/文本帧语义不变 | `xz_server::ws::tests::mqtt_gateway_query_requires_exact_match` |
+| I3 | **`mqtt` 凭据派生规则** | `client_id=GID_{model}@@@{mac}@@@{mac}`，model 的 `:`/空格与 device_id 的 `:` 替换为 `_`；device_model 解析顺序：头 `device-model`→`device_model`→`model`→body `board.type`→body `model`→`default`；`username=Base64("{\"ip\": \"unknown\"}")`（上游 `json.dumps` 带空格，golden `eyJpcCI6ICJ1bmtub3duIn0=`）；`password=Base64(HMAC-SHA-256(key, client_id+"|"+username))`，无 key 为 `""`；`publish_topic="device-server"`、`subscribe_topic="devices/p2p/{mac}"` | `xz_server::ota::tests::handle_ota_emits_gateway_section_with_golden_fields`、`xz_server::ota::tests::handle_ota_gateway_password_empty_without_key`、`xz_server::ota::tests::gateway_client_id_defaults_and_normalizes_model`、`xz_server::ota::tests::device_model_prefers_headers_then_body_then_default` |
+| I4 | **网关下行 16B 头布局** | `[0]=1(type)`、`[1]=0(保留)`、`[2:4]`=payload 长度、`[4:8]`=sequence(每包 +1)、`[8:12]`=系统毫秒 `% 2^32`、`[12:16]`=opus 长度(与 `[2:4]` 同值)、`[16..]`=opus 负载；全部大端 | `xz_protocol::binary::tests::gateway_downlink_header_is_16_bytes_with_shared_length_fields`、`xz_server::session::tests::gateway_downlink_frames_use_16b_header_and_increment_sequence` |
+| I5 | **网关上行 16B 解析** | `len >= 16` 时只读 `[8:12]` timestamp，音频取 `[16..]` **到结尾**（不读 `[0:8]`/`[12:16]`、不按长度截断），payload 进入解码/VAD/ASR | `xz_protocol::binary::tests::gateway_uplink_reads_timestamp_and_payload_to_end`、`xz_server::session::tests::gateway_uplink_frame_payload_reaches_asr_and_short_frame_falls_back` |
+| I6 | **上行短帧回退裸 opus** | `len < 16` 时 timestamp=0、payload=整段（不报错、不断连） | `xz_protocol::binary::tests::gateway_uplink_short_frame_falls_back_to_bare_opus`、`xz_server::session::tests::gateway_uplink_frame_payload_reaches_asr_and_short_frame_falls_back` |
+
+---
+
 ## 验证方式（CI 门禁）
 
 ```bash
@@ -197,9 +214,9 @@ cargo fmt --all -- --check
 | crate | 测试数 | 说明 |
 |---|---|---|
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
-| `xz-protocol` | 42 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头、iot 上下行与 mcp JSON-RPC 构造 |
-| `xz-provider` | 60（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS、Message 工具回填序列化、SSE tool_call 解码 |
-| `xz-server` | 76（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、设备工具表与工具执行、TLS1.2 静态 RSA / TLS1.3 CHACHA20 正反向握手 |
+| `xz-protocol` | 45 | OTA 响应模型与固件校验、文本帧枚举与能力判定、v1/v2/v3 与网关 16B 二进制帧头、iot 上下行与 mcp JSON-RPC 构造 |
+| `xz-provider` | 59（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS、Message 工具回填序列化、SSE tool_call 解码 |
+| `xz-server` | 96（另 e2e 7） | 路由、OTA 请求头/响应/固件闸/网关 mqtt 段、WS 握手/hello/尺寸上限/尾窗/网关查询标记、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort/网关帧分流、设备工具表与工具执行、会话工具注入/执行/回填闭环（H9）、TLS1.2 静态 RSA / TLS1.3 CHACHA20 正反向握手 |
 
 维护者改动任一契约条目时的步骤：
 

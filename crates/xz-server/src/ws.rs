@@ -9,6 +9,7 @@
 use std::time::Instant;
 
 use axum::extract::ws::{CloseCode, CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::RawQuery;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use tokio::sync::mpsc;
@@ -18,7 +19,8 @@ use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Features, Listen, ListenState, ServerMessage};
 
 use crate::session::{
-    spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, STOP_UPLINK_WINDOW,
+    spawn_session, AbortToken, FrameMode, OutputPayload, SessionCommand, SessionOutput,
+    SessionParams, STOP_UPLINK_WINDOW,
 };
 use crate::tools::{SharedToolTable, WsSession};
 use crate::AppState;
@@ -252,11 +254,25 @@ pub fn device_id_from_headers(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// 查询串是否精确命中 MQTT 网关标记 `from=mqtt_gateway`。
+///
+/// 契约 I2：网关模式**只由查询参数决定**，不得按报文首字节嗅探；其它取值
+/// （如 `from=mqtt_gateway2`）一律按普通连接处理。上游依据
+/// `core/connection.py:226-230` 的 `request_path.endswith("?from=mqtt_gateway")`。
+pub fn is_mqtt_gateway_query(query: Option<&str>) -> bool {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .any(|pair| pair == "from=mqtt_gateway")
+}
+
 pub async fn handle_ws(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
+    RawQuery(query): RawQuery,
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> impl IntoResponse {
+    let gateway = is_mqtt_gateway_query(query.as_deref());
     // 握手耗时从「收到 HTTP 升级请求」算起：设备 10s 内收不到 server hello 就断（§8.1 第 8 条）。
     let connected_at = Instant::now();
     // 库层兜底上限取设备能力中的最大值（8192B），避免在 hello 之前就把声明 mcp 的
@@ -266,7 +282,7 @@ pub async fn handle_ws(
         .max_message_size(MAX_AGGREGATE_BYTES_MCP)
         .max_frame_size(MAX_AGGREGATE_BYTES_MCP);
     match device_id_from_headers(&headers) {
-        Some(id) => ws.on_upgrade(move |socket| session(socket, id, state, connected_at)),
+        Some(id) => ws.on_upgrade(move |socket| session(socket, id, state, connected_at, gateway)),
         None => ws.on_upgrade(|mut socket| async move {
             let _ = socket
                 .send(Message::Text(MISSING_DEVICE_ID_PROMPT.into()))
@@ -276,12 +292,31 @@ pub async fn handle_ws(
     }
 }
 
-async fn session(mut socket: WebSocket, device_id: String, state: AppState, connected_at: Instant) {
-    info!(device_id = %device_id, "device connected");
+async fn session(
+    mut socket: WebSocket,
+    device_id: String,
+    state: AppState,
+    connected_at: Instant,
+    gateway: bool,
+) {
+    let frame_mode = if gateway {
+        FrameMode::MqttGateway
+    } else {
+        FrameMode::Negotiated
+    };
+    info!(device_id = %device_id, mqtt_gateway = gateway, "device connected");
     // 每连接一份工具表：接入层收设备上行、会话 actor 每轮注入工具并执行调用；
     // 连接结束即销毁，不跨连接共享（Issue #5 边界）。
     let tools = SharedToolTable::new(WsSession::new(device_id.clone()));
-    serve_connection(&mut socket, &device_id, &state, connected_at, &tools).await;
+    serve_connection(
+        &mut socket,
+        &device_id,
+        &state,
+        connected_at,
+        &tools,
+        frame_mode,
+    )
+    .await;
     // 清在途工具调用：等待设备回执的会话 actor 立即按「连接已关闭」收尾，
     // 不必空等 30s 工具超时。
     tools.close().await;
@@ -295,6 +330,7 @@ async fn serve_connection(
     state: &AppState,
     connected_at: Instant,
     tools: &SharedToolTable,
+    frame_mode: FrameMode,
 ) {
     let idle = Duration::from_secs(state.config.close_connection_no_voice_time);
     let abort = AbortToken::new();
@@ -472,12 +508,15 @@ async fn serve_connection(
                                     }
                                 };
                                 let (tx, rx) = spawn_session(
-                                    providers,
-                                    params,
-                                    version,
-                                    hello.session_id.clone(),
-                                    tools.clone(),
-                                    STOP_UPLINK_WINDOW,
+                                    SessionParams {
+                                        providers,
+                                        audio_params: params,
+                                        version,
+                                        session_id: hello.session_id.clone(),
+                                        tools: tools.clone(),
+                                        stop_window: STOP_UPLINK_WINDOW,
+                                        frame_mode,
+                                    },
                                     abort.clone(),
                                 );
                                 command_tx = Some(tx);
@@ -836,6 +875,20 @@ close_connection_no_voice_time: 120
             device_id_from_headers(&h).as_deref(),
             Some("aa:bb:cc:dd:ee:ff")
         );
+    }
+
+    /// 契约 I2：查询串必须精确命中 `from=mqtt_gateway` 才进入网关帧模式。
+    #[test]
+    fn mqtt_gateway_query_requires_exact_match() {
+        assert!(is_mqtt_gateway_query(Some("from=mqtt_gateway")));
+        assert!(is_mqtt_gateway_query(Some("a=1&from=mqtt_gateway")));
+        assert!(is_mqtt_gateway_query(Some("from=mqtt_gateway&b=2")));
+        // 非精确取值不得进入网关模式
+        assert!(!is_mqtt_gateway_query(Some("from=mqtt_gateway2")));
+        assert!(!is_mqtt_gateway_query(Some("from=other")));
+        assert!(!is_mqtt_gateway_query(Some("xfrom=mqtt_gateway")));
+        assert!(!is_mqtt_gateway_query(Some("")));
+        assert!(!is_mqtt_gateway_query(None));
     }
 
     /// 契约 C5：server hello 必须带非空 session_id、transport=websocket，且 type=hello。

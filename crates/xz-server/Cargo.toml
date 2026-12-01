@@ -32,6 +32,11 @@ xz-protocol = { path = "../xz-protocol" }
 xz-provider = { path = "../xz-provider" }
 chrono = "0.4"
 serde_yaml = "0.9"
+# MQTT 网关 OTA 段派生：HMAC-SHA-256 签名与标准 Base64。二者均已在 Cargo.lock
+# （sha2 为 xz-provider 直接依赖、base64 为传递依赖），此处仅提升为 xz-server 直接依赖，
+# 不新增任何 crate 或版本（见 Issue #21 PR 说明与契约 I3）。
+sha2 = "0.10"
+base64 = "0.22"
 openssl = { version = "0.10", optional = true }
 tokio-openssl = { version = "0.6", optional = true }
 

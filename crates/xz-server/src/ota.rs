@@ -1,13 +1,119 @@
 //! OTA 接口：设备上电后第一个请求，决定它连哪个 WS/MQTT 网关、是否升级固件。
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use tracing::warn;
 use xz_core::config::FirmwareConfig;
-use xz_protocol::ota::{Firmware, OtaRequestHeaders, OtaResponse, ServerTime, Websocket};
+use xz_protocol::ota::{Firmware, Mqtt, OtaRequestHeaders, OtaResponse, ServerTime, Websocket};
 
 use crate::AppState;
+
+/// 上游 `json.dumps({"ip": "unknown"})` 的默认分隔形态（冒号后带空格）。
+/// 网关以该字节串的 Base64 作 username 验证，故不能用紧凑 JSON。
+const MQTT_USERNAME_JSON: &[u8] = b"{\"ip\": \"unknown\"}";
+
+/// 解析设备型号：请求头 `device-model` → `device_model` → `model`
+/// → body `board.type` → body `model` → `"default"`（上游 `ota_handler.py:184-201`）。
+pub fn device_model(headers: &HeaderMap, body: Option<&serde_json::Value>) -> String {
+    let header = |k: &str| {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    for k in ["device-model", "device_model", "model"] {
+        if let Some(v) = header(k) {
+            return v;
+        }
+    }
+    if let Some(body) = body {
+        let from_body = [
+            body.get("board").and_then(|b| b.get("type")),
+            body.get("model"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .find(|s| !s.is_empty());
+        if let Some(v) = from_body {
+            return v.to_string();
+        }
+    }
+    "default".to_string()
+}
+
+/// 网关 client_id 派生：`GID_{model}@@@{mac}@@@{mac}`，其中 model 的 `:` 与空格、
+/// device_id 的 `:` 都替换为 `_`（上游 `ota_handler.py:238-246`）。
+pub fn gateway_client_id(model: &str, device_id: &str) -> String {
+    let group_id = format!("GID_{}", model.replace([':', ' '], "_"));
+    let mac_safe = device_id.replace(':', "_");
+    format!("{group_id}@@@{mac_safe}@@@{mac_safe}")
+}
+
+/// 标准 HMAC-SHA-256。`xz-server` 只新增 `sha2`/`base64` 直接依赖，
+/// 不引入 `hmac` crate（避免锁文件新增包），此处按 RFC 2104 实现。
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    let mut outer = Sha256::new();
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    inner.update(ipad);
+    inner.update(message);
+    outer.update(opad);
+    outer.update(inner.finalize());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// 构造 OTA 的 `mqtt` 段（仅 `server.mqtt_gateway` 非空时调用）。
+///
+/// 字段逐条对齐上游 `ota_handler.py:235-280`：endpoint 原样；client_id 规则见
+/// [`gateway_client_id`]；username 为带空格 JSON 的标准 Base64；password 为
+/// `Base64(HMAC-SHA-256(key, client_id|username))`，无 key 时为空串。
+pub fn mqtt_section(
+    endpoint: &str,
+    signature_key: Option<&str>,
+    device_id: &str,
+    model: &str,
+) -> Mqtt {
+    let client_id = gateway_client_id(model, device_id);
+    let username = base64::engine::general_purpose::STANDARD.encode(MQTT_USERNAME_JSON);
+    let password = match signature_key.filter(|k| !k.is_empty()) {
+        Some(key) => {
+            let message = format!("{client_id}|{username}");
+            base64::engine::general_purpose::STANDARD
+                .encode(hmac_sha256(key.as_bytes(), message.as_bytes()))
+        }
+        None => String::new(),
+    };
+    let mac_safe = device_id.replace(':', "_");
+    Mqtt {
+        endpoint: endpoint.to_string(),
+        client_id,
+        username,
+        password,
+        publish_topic: "device-server".to_string(),
+        subscribe_topic: format!("devices/p2p/{mac_safe}"),
+    }
+}
 
 /// 从上游 ota_handler 的判断逻辑里提取设备身份头。
 pub fn request_headers(headers: &HeaderMap) -> OtaRequestHeaders {
@@ -90,9 +196,19 @@ pub fn firmware_section(cfg: Option<&FirmwareConfig>) -> Option<Firmware> {
     }
 }
 
-pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Json<OtaResponse> {
-    let _req = request_headers(&headers);
+pub async fn handle_ota(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Json<OtaResponse> {
+    let req = request_headers(&headers);
     let cfg = &state.config;
+    // body 非法 JSON 按上游容错为 `{}`，不得 500。
+    let body_value: Option<serde_json::Value> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body).ok()
+    };
     let mut resp = OtaResponse {
         server_time: Some(ServerTime {
             // 上游 `int(round(time.time() * 1000))`：毫秒级 Unix 时间戳
@@ -101,19 +217,39 @@ pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Js
             // 小时/分钟口径由 #11 统一，本 Issue 不改语义。
             timezone_offset: timezone_offset_minutes(&cfg.server.timezone_offset),
         }),
-        websocket: Some(Websocket {
-            url: websocket_url(
-                &headers,
-                cfg.server.websocket.as_deref(),
-                cfg.server.port,
-                cfg.server.tls.enabled,
-            ),
-            version: Some(cfg.xiaozhi.websocket_protocol_version),
-            ..Default::default()
-        }),
         firmware: firmware_section(cfg.server.firmware.as_ref()),
         ..Default::default()
     };
+    // 契约 I1：配置了网关时只下发 `mqtt` 段（与 `websocket` 二选一，上游同构）；
+    // 未配置时保持既有 `websocket` 分支不变（A7）。
+    match cfg
+        .server
+        .mqtt_gateway
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(endpoint) => {
+            let model = device_model(&headers, body_value.as_ref());
+            resp.mqtt = Some(mqtt_section(
+                endpoint,
+                cfg.server.mqtt_signature_key.as_deref(),
+                &req.device_id,
+                &model,
+            ));
+        }
+        None => {
+            resp.websocket = Some(Websocket {
+                url: websocket_url(
+                    &headers,
+                    cfg.server.websocket.as_deref(),
+                    cfg.server.port,
+                    cfg.server.tls.enabled,
+                ),
+                version: Some(cfg.xiaozhi.websocket_protocol_version),
+                ..Default::default()
+            });
+        }
+    }
     // 防御性收口：无论上游怎么拼装，非法 firmware 都不得离开进程。
     if let Some(bad) = resp.take_invalid_firmware() {
         warn!(
@@ -253,7 +389,7 @@ xiaozhi:
             ("host", "10.0.0.5:8000"),
             ("device-id", "aa:bb:cc:dd:ee:ff"),
         ]);
-        let Json(resp) = handle_ota(State(state), h).await;
+        let Json(resp) = handle_ota(State(state), h, Bytes::new()).await;
         let v = serde_json::to_value(&resp).unwrap();
         assert!(v.get("mqtt").is_none(), "不得出现 mqtt 键: {v}");
         assert!(v.get("websocket").is_some());
@@ -269,7 +405,12 @@ xiaozhi:
     #[tokio::test]
     async fn server_time_uses_milliseconds_and_minute_offset() {
         let state = cfg_without_mqtt();
-        let Json(resp) = handle_ota(State(state), hm(&[("device-id", "aa:bb:cc:dd:ee:ff")])).await;
+        let Json(resp) = handle_ota(
+            State(state),
+            hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+            Bytes::new(),
+        )
+        .await;
         let st = resp.server_time.expect("必须下发 server_time");
         // 毫秒时间戳在当前年代应落在 1e12..1e13 区间（秒级约 1e9）。
         assert!(
@@ -298,6 +439,7 @@ xiaozhi:
             &handle_ota(
                 State(state.clone()),
                 hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+                Bytes::new(),
             )
             .await
             .0,
@@ -352,6 +494,7 @@ xiaozhi:
             &handle_ota(
                 State(cfg_with_firmware(valid_fw_cfg())),
                 hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+                Bytes::new(),
             )
             .await
             .0,
@@ -395,6 +538,7 @@ xiaozhi:
                 &handle_ota(
                     State(cfg_with_firmware(fw)),
                     hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+                    Bytes::new(),
                 )
                 .await
                 .0,
@@ -424,5 +568,107 @@ xiaozhi:
             "非法配置必须被过滤为 None"
         );
         assert!(firmware_section(Some(&valid_fw_cfg())).is_some());
+    }
+
+    fn cfg_with_gateway(signature_key: Option<&str>) -> AppState {
+        let mut config: xz_core::config::Config = serde_yaml::from_str(
+            r#"
+server:
+  ip: 127.0.0.1
+  port: 8000
+  http_port: 8003
+  websocket: wss://api.example.com/xiaozhi/v1/
+  mqtt_gateway: mqtt.example.com:1883
+xiaozhi:
+  type: hello
+  version: 1
+  transport: websocket
+"#,
+        )
+        .unwrap();
+        config.server.mqtt_signature_key = signature_key.map(str::to_string);
+        AppState::new(config)
+    }
+
+    /// 契约 I1/I3：配置网关时 OTA 下发 `mqtt` 段，字段与上游 golden 逐字节一致，
+    /// 且与 `websocket` 二选一。
+    #[tokio::test]
+    async fn handle_ota_emits_gateway_section_with_golden_fields() {
+        let state = cfg_with_gateway(Some("test-key"));
+        let h = hm(&[
+            ("device-id", "aa:bb:cc:dd:ee:ff"),
+            ("device-model", "xiaozhi-esp32"),
+        ]);
+        let Json(resp) = handle_ota(State(state), h, Bytes::new()).await;
+        let v = serde_json::to_value(&resp).unwrap();
+        assert!(
+            v.get("websocket").is_none(),
+            "网关分支不得下发 websocket 段: {v}"
+        );
+        let mqtt = &v["mqtt"];
+        assert_eq!(mqtt["endpoint"], "mqtt.example.com:1883");
+        assert_eq!(
+            mqtt["client_id"],
+            "GID_xiaozhi-esp32@@@aa_bb_cc_dd_ee_ff@@@aa_bb_cc_dd_ee_ff"
+        );
+        assert_eq!(mqtt["username"], "eyJpcCI6ICJ1bmtub3duIn0=");
+        assert_eq!(
+            mqtt["password"],
+            "AwQ0qA6sC2rMneTAvlnShd2jbhOp0uPrSSwZojVhJ6Y="
+        );
+        assert_eq!(mqtt["publish_topic"], "device-server");
+        assert_eq!(mqtt["subscribe_topic"], "devices/p2p/aa_bb_cc_dd_ee_ff");
+        assert!(v.get("server_time").is_some());
+    }
+
+    /// 契约 I3：无 `mqtt_signature_key` 时 password 为空串。
+    #[tokio::test]
+    async fn handle_ota_gateway_password_empty_without_key() {
+        let v = serde_json::to_value(
+            &handle_ota(
+                State(cfg_with_gateway(None)),
+                hm(&[
+                    ("device-id", "aa:bb:cc:dd:ee:ff"),
+                    ("device-model", "xiaozhi-esp32"),
+                ]),
+                Bytes::new(),
+            )
+            .await
+            .0,
+        )
+        .unwrap();
+        assert_eq!(v["mqtt"]["password"], "", "无 key 时 password 必须是空串");
+    }
+
+    /// 契约 I3：无 model 时 `GID_default`；model 含 `:`/空格时按 `_` 归一。
+    #[test]
+    fn gateway_client_id_defaults_and_normalizes_model() {
+        assert_eq!(
+            gateway_client_id("default", "aa:bb:cc"),
+            "GID_default@@@aa_bb_cc@@@aa_bb_cc"
+        );
+        assert_eq!(
+            gateway_client_id("foo:bar baz", "aa:bb:cc"),
+            "GID_foo_bar_baz@@@aa_bb_cc@@@aa_bb_cc"
+        );
+    }
+
+    /// device_model 解析顺序：请求头优先，其次 body `board.type`/`model`，最后 default。
+    #[test]
+    fn device_model_prefers_headers_then_body_then_default() {
+        let h = hm(&[("device-model", "from-header")]);
+        assert_eq!(device_model(&h, None), "from-header");
+
+        let h = hm(&[("model", "hdr-model")]);
+        let body = serde_json::json!({"board": {"type": "board-type"}});
+        assert_eq!(device_model(&h, Some(&body)), "hdr-model");
+
+        let body = serde_json::json!({"board": {"type": "board-type"}});
+        assert_eq!(device_model(&HeaderMap::new(), Some(&body)), "board-type");
+
+        let body = serde_json::json!({"model": "body-model"});
+        assert_eq!(device_model(&HeaderMap::new(), Some(&body)), "body-model");
+
+        assert_eq!(device_model(&HeaderMap::new(), None), "default");
     }
 }
