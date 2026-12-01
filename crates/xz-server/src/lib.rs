@@ -15,6 +15,7 @@ use tower_http::trace::TraceLayer;
 
 pub mod ota;
 pub mod session;
+pub mod text;
 pub mod ws;
 
 /// OTA 接口路径，GET/POST 均可（设备固件两个方法都用）。
