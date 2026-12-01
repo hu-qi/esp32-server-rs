@@ -29,7 +29,16 @@ pub fn request_headers(headers: &HeaderMap) -> OtaRequestHeaders {
 }
 
 /// 对应上游 `_get_websocket_url`：配置里写了具体地址就用它，否则按请求 host 拼默认地址。
-pub fn websocket_url(headers: &HeaderMap, configured: Option<&str>, port: u16) -> String {
+///
+/// 契约 A4：启用 `server.tls` 时 WS 端口已是 WSS，默认地址必须下发 `wss://`——
+/// 小鸿 `ws_tls` 拒绝明文，下发 `ws://` 会让设备连不上。显式配置 `server.websocket`
+/// 时仍原样下发（由运维保证 scheme 与监听一致）。
+pub fn websocket_url(
+    headers: &HeaderMap,
+    configured: Option<&str>,
+    port: u16,
+    tls_enabled: bool,
+) -> String {
     if let Some(cfg) = configured {
         if !cfg.contains("你的") && !cfg.trim().is_empty() {
             return cfg.to_string();
@@ -40,7 +49,8 @@ pub fn websocket_url(headers: &HeaderMap, configured: Option<&str>, port: u16) -
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.split(':').next())
         .unwrap_or("127.0.0.1");
-    format!("ws://{host}:{port}/xiaozhi/v1/")
+    let scheme = if tls_enabled { "wss" } else { "ws" };
+    format!("{scheme}://{host}:{port}/xiaozhi/v1/")
 }
 
 /// 解析配置里的时区偏移。
@@ -92,7 +102,12 @@ pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Js
             timezone_offset: timezone_offset_minutes(&cfg.server.timezone_offset),
         }),
         websocket: Some(Websocket {
-            url: websocket_url(&headers, cfg.server.websocket.as_deref(), cfg.server.port),
+            url: websocket_url(
+                &headers,
+                cfg.server.websocket.as_deref(),
+                cfg.server.port,
+                cfg.server.tls.enabled,
+            ),
             version: Some(cfg.xiaozhi.websocket_protocol_version),
             ..Default::default()
         }),
@@ -128,12 +143,37 @@ mod tests {
     fn configured_websocket_wins_unless_placeholder() {
         let h = hm(&[("host", "10.0.0.5:8000")]);
         assert_eq!(
-            websocket_url(&h, Some("wss://api.example.com/xiaozhi/v1/"), 8000),
+            websocket_url(&h, Some("wss://api.example.com/xiaozhi/v1/"), 8000, false),
             "wss://api.example.com/xiaozhi/v1/"
         );
         assert_eq!(
-            websocket_url(&h, Some("ws://你的ip/xiaozhi/v1/"), 8000),
+            websocket_url(&h, Some("ws://你的ip/xiaozhi/v1/"), 8000, false),
             "ws://10.0.0.5:8000/xiaozhi/v1/"
+        );
+        // 显式配置优先于 TLS 自动 scheme：运维写什么就下发什么。
+        assert_eq!(
+            websocket_url(&h, Some("wss://api.example.com/xiaozhi/v1/"), 8000, true),
+            "wss://api.example.com/xiaozhi/v1/"
+        );
+    }
+
+    /// 契约 A4：启用 `server.tls` 且未显式配置 `server.websocket` 时，
+    /// 默认地址必须下发 `wss://`，否则小鸿 `ws_tls` 拒绝明文、设备连不上。
+    #[test]
+    fn default_url_uses_wss_when_tls_is_enabled() {
+        let h = hm(&[("host", "10.0.0.5:8000")]);
+        assert_eq!(
+            websocket_url(&h, None, 8000, false),
+            "ws://10.0.0.5:8000/xiaozhi/v1/"
+        );
+        assert_eq!(
+            websocket_url(&h, None, 8000, true),
+            "wss://10.0.0.5:8000/xiaozhi/v1/"
+        );
+        // 占位符按“未配置”处理，同样跟随 TLS 选择 scheme。
+        assert_eq!(
+            websocket_url(&h, Some("ws://你的ip/xiaozhi/v1/"), 8000, true),
+            "wss://10.0.0.5:8000/xiaozhi/v1/"
         );
     }
 

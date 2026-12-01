@@ -32,13 +32,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{info, warn};
 use xz_core::config::TlsConfig;
 
-/// 服务端 cipher list。
+/// 服务端 cipher list（仅作用于 ≤TLS1.2）。
 ///
 /// 前半是常规 ECDHE 套件（供 ESP32、浏览器、其它现代客户端），**后半是静态 RSA 套件**
 /// ——小鸿 mbedTLS 去掉 ECDHE-RSA 后只剩这些：
 /// `TLS_RSA_WITH_AES_128_GCM_SHA256`(AES128-GCM-SHA256)、
 /// `TLS_RSA_WITH_AES_128_CBC_SHA`(AES128-SHA) 等。
 /// 只保留现代强套件会让小鸿**握手直接失败**，因此必须显式列全。
+///
+/// 注意：`set_cipher_list` **只影响 TLS1.2 及以下**；TLS1.3 的套件由 OpenSSL 默认
+/// `ciphersuites` 决定（默认含 `TLS_CHACHA20_POLY1305_SHA256`）。因此本清单既不能
+/// 裁掉、也不能补上 TLS1.3 的 CHACHA20——覆盖第二条通路靠的是不限制 TLS1.3 默认套件。
 pub const DEFAULT_CIPHER_LIST: &str = concat!(
     // ECDHE-RSA（常规客户端优先）
     "ECDHE-RSA-AES128-GCM-SHA256:",
@@ -335,6 +339,59 @@ mod tests {
         let cipher = client.ssl().current_cipher().unwrap();
         assert_eq!(cipher.name(), "AES128-SHA", "必须协商纯 RSA 套件");
         assert!(is_static_rsa_suite(cipher.name()));
+
+        let mut buf = [0u8; 2];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        server.await.unwrap();
+    }
+
+    /// 契约 F3（核心证据）：服务端 acceptor 必须能与「只支持 TLS1.3 + 仅 CHACHA20」
+    /// 的客户端完成握手——这正是小鸿自有域名 / mongoose TLS 通路的能力边界
+    /// （`ota.c:75-99`：ClientHello 只发 `0x0304` + `TLS_CHACHA20_POLY1305_SHA256`）。
+    #[tokio::test]
+    async fn acceptor_negotiates_tls13_with_chacha20_only_client() {
+        let (cert, key, _dir) = self_signed();
+        let cfg = tls_cfg(&cert, &key);
+        let acceptor = build_acceptor(&cfg).expect("应能构造 acceptor");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut s = handshake(acceptor.context(), stream).await.unwrap();
+            s.write_all(b"ok").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        // 客户端侧模拟小鸿 mongoose 通路：只开 TLS1.3，且只允许 CHACHA20 套件。
+        let mut b = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        b.set_verify(SslVerifyMode::NONE);
+        b.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        b.set_max_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        b.set_ciphersuites("TLS_CHACHA20_POLY1305_SHA256").unwrap();
+        let connector = b.build();
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let ssl = connector
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let mut client = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+        Pin::new(&mut client)
+            .connect()
+            .await
+            .expect("TLS1.3 + CHACHA20 必须握手成功");
+
+        assert_eq!(client.ssl().version_str(), "TLSv1.3", "必须协商 TLS1.3");
+        let cipher = client.ssl().current_cipher().unwrap();
+        assert_eq!(
+            cipher.name(),
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "必须协商 CHACHA20 套件"
+        );
 
         let mut buf = [0u8; 2];
         client.read_exact(&mut buf).await.unwrap();
