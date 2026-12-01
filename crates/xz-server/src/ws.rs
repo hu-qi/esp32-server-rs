@@ -800,24 +800,50 @@ close_connection_no_voice_time: 120
         assert_eq!(v["transport"], "websocket");
         let sid = v["session_id"].as_str().expect("session_id 必须是字符串");
         assert!(!sid.is_empty(), "server hello 必须携带非空 session_id: {v}");
-        // 上游用 uuid4()；小鸿也要求 UUID 形状，因此必须是 RFC 4122 v4。
-        let parts: Vec<&str> = sid.split('-').collect();
-        assert_eq!(parts.len(), 5, "session_id 必须是 UUID 形状: {sid}");
-        assert_eq!(
-            [
-                parts[0].len(),
-                parts[1].len(),
-                parts[2].len(),
-                parts[3].len(),
-                parts[4].len()
-            ],
-            [8, 4, 4, 4, 12],
-            "UUID 分组长度不符: {sid}"
-        );
-        assert!(parts[2].starts_with('4'), "必须是 v4 UUID: {sid}");
+        assert_uuid_v4(sid);
+    }
+
+    /// 契约 C4：`session_id` 必须是 RFC 4122 **UUID v4**——用正则做形状校验，
+    /// 而不是数连字符（`4` 版本位与 `[89ab]` 变体位都要卡住）。
+    #[tokio::test]
+    async fn session_id_matches_rfc4122_v4_regex() {
+        let state = AppState::new(cfg());
+        let hello = ClientMessage::Hello(xz_protocol::json::Hello {
+            version: 1,
+            transport: "websocket".into(),
+            audio_params: None,
+            features: Default::default(),
+        });
+        // 多轮生成，降低「碰巧合法」的概率
+        for _ in 0..32 {
+            let Some(ServerMessage::Hello(h)) = handle_client_message(&hello, &state).await else {
+                panic!("应回 server hello");
+            };
+            assert_uuid_v4(&h.session_id);
+        }
+    }
+
+    /// RFC 4122 v4 的字面正则（版本位 `4`、变体位 `[89ab]`），不引入 regex 依赖，
+    /// 因此在这里手写等价校验并显式对照正则的每一段。
+    fn assert_uuid_v4(s: &str) {
+        let hex = |c: char| c.is_ascii_hexdigit();
+        let b = s.as_bytes();
+        assert_eq!(b.len(), 36, "UUID 长度必须是 36: {s}");
+        for (i, c) in s.chars().enumerate() {
+            match i {
+                8 | 13 | 18 | 23 => assert_eq!(c, '-', "第 {i} 位必须是连字符: {s}"),
+                _ => assert!(hex(c), "第 {i} 位必须是十六进制字符: {s}"),
+            }
+        }
+        assert_eq!(&s[14..15], "4", "版本位必须是 4（UUIDv4）: {s}");
         assert!(
-            ["8", "9", "a", "b"].contains(&&parts[3][..1]),
-            "variant 必须是 10xx: {sid}"
+            ["8", "9", "a", "b", "A", "B"].contains(&&s[19..20]),
+            "变体位必须是 10xx: {s}"
+        );
+        assert!(
+            s.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || c.is_ascii_digit()),
+            "输出使用小写十六进制: {s}"
         );
     }
 
