@@ -1,717 +1,1145 @@
-//! 每连接会话状态：设备工具表、mcp 在途调用、iot 状态与能力描述。
+//! 一次 WS 语音会话的状态机与音频链路驱动。
 //!
-//! **每个 WS 连接一个 [`WsSession`]，随连接创建/销毁，禁止跨会话共享**：
-//! 工具表来自该设备自己 hello 后的 `iot` / `mcp` 上报，跨设备共享等于把 A 设备的
-//! 执行能力暴露给 B 设备的会话（见 Issue #5 边界「不实现跨设备工具共享」）。
-//!
-//! 本模块只做纯状态编排：不碰 socket、不碰 axum 类型，因此可以单测。
+//! 上游对应 `core/connection.py`：连接/会话生命周期与「音频 → VAD → ASR → LLM → TTS」
+//! 的编排。这里把编排放在 `xz-server` 的会话层（非 handler），协议编解码复用
+//! `xz-protocol`，provider 能力复用 `xz-provider` 的 trait。
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
-use tokio::sync::oneshot;
-use tracing::{debug, info, warn};
-use xz_protocol::iot::{IotCommand, IotDescriptor, IotDownlink, IotUplink};
-use xz_protocol::json::{Features, ServerMessage};
-use xz_protocol::mcp::{JsonRpc, MCP_TOOLS_CALL_ID_BASE, MCP_TOOLS_LIST_ID};
-use xz_provider::{ToolCall, ToolSpec};
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use xz_core::audio::AudioParams;
+use xz_core::{Error, Result};
+use xz_protocol::binary::{AudioFrame, ProtocolVersion, TYPE_AUDIO};
+use xz_protocol::json::{ServerMessage, TextPayload, Tts, TtsState};
+use xz_provider::{LlmChunk, Message, ProviderBundle, Role};
 
-/// 工具调用等待设备回执的超时，与上游 `mcp_handler.py` 的默认 30s 对齐。
-pub const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::text;
 
-/// 工具名 → 执行路由。白名单校验的唯一入口。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolRoute {
-    /// 设备 IoT 方法：下行 `iot` 命令，结果取设备随后上报的 `states`。
-    Iot { device: String, method: String },
-    /// 设备 MCP 工具：下行 `tools/call`，原始工具名保留在设备侧。
-    Mcp { name: String },
+/// `listen stop` 之后的上行收尾窗口。小鸿固件在 VAD 段结束时发 `listen stop`，
+/// 但最后 1~2 帧二进制可能仍在途；服务端不能收到 stop 就立即关闭音频通道
+/// （`docs/knowledge/03-xiaohong-device-integration.md` §8.1、§9.3；设备依据 `agent_task.c:878-901`）。
+pub const STOP_UPLINK_WINDOW: Duration = Duration::from_millis(200);
+
+const SYSTEM_PROMPT: &str = "你是一个简洁、友好的语音助手，回答尽量口语化且短。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
 }
 
-/// 设备声明的 mcp 工具（`tools/list` 的 `result.tools[]` 单项）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpToolDecl {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Value,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEvent {
+    ListenStart,
+    ListenStop,
+    Utterance,
+    FirstAudio,
+    TurnDone,
+    Abort,
 }
 
-impl McpToolDecl {
-    pub fn from_value(v: &Value) -> Option<Self> {
-        let name = v.get("name").and_then(Value::as_str)?.trim();
-        if name.is_empty() {
-            return None;
-        }
-        Some(Self {
-            name: name.to_string(),
-            description: v
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            input_schema: v
-                .get("inputSchema")
-                .filter(|s| s.is_object())
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
-        })
+/// 状态转移，对齐上游 `core/connection.py` 的 Idle→Listening→Thinking→Speaking 语义。
+pub fn next_state(state: SessionState, event: SessionEvent) -> SessionState {
+    match (state, event) {
+        (_, SessionEvent::Abort) => SessionState::Idle,
+        (SessionState::Idle, SessionEvent::ListenStart) => SessionState::Listening,
+        (SessionState::Listening, SessionEvent::ListenStop) => SessionState::Idle,
+        (SessionState::Listening, SessionEvent::Utterance) => SessionState::Thinking,
+        (SessionState::Thinking, SessionEvent::FirstAudio) => SessionState::Speaking,
+        (SessionState::Speaking, SessionEvent::TurnDone) => SessionState::Idle,
+        (state, _) => state,
     }
 }
 
-/// 每会话的设备工具表：清洗后的工具名 → 路由，以及供 LLM 使用的 ToolSpec 列表。
-#[derive(Debug, Default)]
-pub struct DeviceToolTable {
-    routes: BTreeMap<String, ToolRoute>,
-    specs: Vec<ToolSpec>,
+/// 取消令牌：abort 时自增代次，所有携带旧代次的输出都被视为过期。
+#[derive(Debug, Clone, Default)]
+pub struct AbortToken {
+    generation: Arc<AtomicU64>,
 }
 
-impl DeviceToolTable {
+impl AbortToken {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 注册一个设备能力描述，返回新增的工具数。
-    ///
-    /// 只把 `methods` 映射成工具（上游控制类工具 `<device>_<method>`）；`properties`
-    /// 仅用于状态校验与初值反推，不单独生成读工具。描述无任何能力时跳过。
-    pub fn register_iot(&mut self, descriptor: &IotDescriptor) -> usize {
-        if descriptor.name.is_empty() {
-            return 0;
-        }
-        if descriptor.methods.is_empty() {
-            return 0;
-        }
-        let mut added = 0;
-        for (method, m) in &descriptor.methods {
-            let base = sanitize_tool_name(&format!("{}_{}", descriptor.name, method));
-            let name = self.unique_name(base);
-            let description = if !m.description.is_empty() {
-                m.description.clone()
-            } else if !descriptor.description.is_empty() {
-                descriptor.description.clone()
-            } else {
-                format!("{} 的 {}", descriptor.name, method)
-            };
-            self.routes.insert(
-                name.clone(),
-                ToolRoute::Iot {
-                    device: descriptor.name.clone(),
-                    method: method.clone(),
-                },
-            );
-            self.specs.push(ToolSpec {
-                name,
-                description,
-                parameters: m.parameters_schema(),
-            });
-            added += 1;
-        }
-        added
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
-    /// 注册一个 mcp 工具。同名冲突时新工具改用后缀名，避免覆盖已有路由。
-    pub fn register_mcp(&mut self, tool: &McpToolDecl) {
-        let name = self.unique_name(sanitize_tool_name(&tool.name));
-        self.routes.insert(
-            name.clone(),
-            ToolRoute::Mcp {
-                name: tool.name.clone(),
-            },
-        );
-        self.specs.push(ToolSpec {
-            name,
-            description: tool.description.clone(),
-            parameters: tool.input_schema.clone(),
-        });
+    /// 立即作废当前轮次（设备 abort / 新唤醒）。
+    pub fn abort(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn route(&self, name: &str) -> Option<&ToolRoute> {
-        self.routes.get(name)
-    }
-
-    /// 供 `Llm::stream(..., tools)` 使用的工具描述。
-    pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.specs.clone()
-    }
-
-    pub fn len(&self) -> usize {
-        self.specs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.specs.is_empty()
-    }
-
-    /// 同名冲突时追加 `_2`、`_3`…，保证「LLM 看到的工具名 → 路由」一一对应。
-    fn unique_name(&self, base: String) -> String {
-        if !self.routes.contains_key(&base) {
-            return base;
-        }
-        let mut i = 2u32;
-        loop {
-            let candidate = format!("{base}_{i}");
-            if !self.routes.contains_key(&candidate) {
-                return candidate;
-            }
-            i += 1;
-        }
+    pub fn is_aborted(&self, generation: u64) -> bool {
+        self.generation() != generation
     }
 }
 
-/// 上游 `mcp_client.py:61-68` 的等价清洗：非 `[A-Za-z0-9_]` 一律替换为 `_`，
-/// 并保证 OpenAI function name 合法（非空、不以数字开头）。
-pub fn sanitize_tool_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 1);
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        out.push_str("tool");
-    }
-    if out.starts_with(|c: char| c.is_ascii_digit()) {
-        out.insert_str(0, "tool_");
-    }
-    out
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputPayload {
+    Text(ServerMessage),
+    Audio(Vec<u8>),
 }
 
-/// 工具调用的执行结果。
-#[derive(Debug)]
-pub struct ToolExecution {
-    /// 需要发往设备的帧（未知工具时为空：不得下发任何成功帧）。
-    pub outbound: Vec<ServerMessage>,
-    pub outcome: ToolOutcome,
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionOutput {
+    pub generation: u64,
+    pub payload: OutputPayload,
 }
 
-#[derive(Debug)]
-pub enum ToolOutcome {
-    /// 无需设备参与即可确定的结果（例如未知工具错误）。
-    Ready(Value),
-    /// 等待设备回执（iot states / mcp result）。
-    Waiting(PendingToolCall),
+#[async_trait]
+pub trait SessionSink: Send {
+    async fn publish(&mut self, out: SessionOutput) -> Result<()>;
 }
 
-/// 在途工具调用。超时即失败，不静默成功。
-#[derive(Debug)]
-pub struct PendingToolCall {
-    rx: oneshot::Receiver<Result<Value, String>>,
+pub struct ChannelSink {
+    tx: mpsc::Sender<SessionOutput>,
 }
 
-impl PendingToolCall {
-    /// 等待设备回执；超时/连接断开都返回 `{"success":false,...}`。
-    pub async fn resolve(self, timeout: Duration) -> Value {
-        match tokio::time::timeout(timeout, self.rx).await {
-            Ok(Ok(Ok(result))) => tool_ok(result),
-            Ok(Ok(Err(error))) => tool_error(error),
-            Ok(Err(_)) => tool_error("tool call cancelled: connection closed"),
-            Err(_) => tool_error(format!("tool call timeout after {}s", timeout.as_secs())),
-        }
+#[async_trait]
+impl SessionSink for ChannelSink {
+    async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+        self.tx
+            .send(out)
+            .await
+            .map_err(|_| Error::Protocol("会话输出通道已关闭".into()))
     }
 }
 
-/// 工具成功结果（回填给 LLM 的内部字段，不进入设备下行帧）。
-pub fn tool_ok(result: Value) -> Value {
-    serde_json::json!({"success": true, "result": result})
+pub struct VoiceSession {
+    pub state: SessionState,
+    audio_params: AudioParams,
+    version: ProtocolVersion,
+    session_id: String,
+    decoder: Box<dyn xz_provider::codec::AudioCodec>,
+    vad: Box<dyn xz_provider::Vad>,
+    asr: Box<dyn xz_provider::Asr>,
+    llm: Box<dyn xz_provider::Llm>,
+    tts: Box<dyn xz_provider::Tts>,
+    history: Vec<Message>,
+    generation: u64,
+    stop_window: Duration,
+    stop_window_deadline: Option<Instant>,
+    timestamp_ms: u32,
 }
 
-/// 工具失败结果。
-pub fn tool_error(error: impl AsRef<str>) -> Value {
-    serde_json::json!({"success": false, "error": error.as_ref()})
-}
-
-/// WS 会话状态。生命周期与单条连接绑定。
-#[derive(Debug)]
-pub struct WsSession {
-    pub device_id: String,
-    pub session_id: Option<String>,
-    /// hello 上报的 features（至少记录 `mcp`，决定是否下发 mcp 报文）。
-    pub features: Features,
-    pub tools: DeviceToolTable,
-    /// 设备已声明的能力描述，按设备名索引（state 校验与初值反推用）。
-    pub descriptors: BTreeMap<String, IotDescriptor>,
-    /// 设备最近一次上报的状态。
-    pub device_states: BTreeMap<String, BTreeMap<String, Value>>,
-    /// mcp `tools/call` 在途调用：JSON-RPC id → 等待者。
-    pub pending: BTreeMap<u64, oneshot::Sender<Result<Value, String>>>,
-    /// iot 命令在途等待：设备名 → 等待者（iot 下行协议没有关联 id，只能按设备名匹配）。
-    pub pending_iot: BTreeMap<String, Vec<oneshot::Sender<Result<Value, String>>>>,
-    /// 下一个 mcp `tools/call` 的 id，从 3 起自增。
-    pub next_call_id: u64,
-}
-
-impl WsSession {
-    pub fn new(device_id: impl Into<String>) -> Self {
+impl VoiceSession {
+    pub fn new(
+        providers: ProviderBundle,
+        audio_params: AudioParams,
+        version: ProtocolVersion,
+        session_id: String,
+        stop_window: Duration,
+    ) -> Self {
         Self {
-            device_id: device_id.into(),
-            session_id: None,
-            features: Features::default(),
-            tools: DeviceToolTable::new(),
-            descriptors: BTreeMap::new(),
-            device_states: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            pending_iot: BTreeMap::new(),
-            next_call_id: MCP_TOOLS_CALL_ID_BASE,
+            state: SessionState::Idle,
+            audio_params,
+            version,
+            session_id,
+            decoder: providers.codec,
+            vad: providers.vad,
+            asr: providers.asr,
+            llm: providers.llm,
+            tts: providers.tts,
+            history: Vec::new(),
+            generation: 0,
+            stop_window,
+            stop_window_deadline: None,
+            timestamp_ms: 0,
         }
     }
 
-    pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools.tool_specs()
+    pub fn audio_params(&self) -> &AudioParams {
+        &self.audio_params
     }
 
-    /// 处理上行 `iot`：注册能力 → 校验/更新状态 → 唤醒在途 iot 调用。
-    pub fn handle_iot_uplink(&mut self, uplink: &IotUplink) {
-        if uplink.descriptors.is_none() && uplink.states.is_none() {
-            warn!(device_id = %self.device_id, "iot 帧既无 descriptors 也无 states，忽略");
-            return;
-        }
-        for descriptor in uplink.parse_descriptors() {
-            if descriptor.name.is_empty() {
-                warn!(device_id = %self.device_id, "能力描述缺 name，跳过");
-                continue;
-            }
-            let added = self.tools.register_iot(&descriptor);
-            if added == 0 {
-                debug!(
-                    device_id = %self.device_id,
-                    device = %descriptor.name,
-                    "能力描述无可执行 methods（或为空），不注册工具"
-                );
-            } else {
-                info!(
-                    device_id = %self.device_id,
-                    device = %descriptor.name,
-                    tools = added,
-                    "注册设备 IoT 能力"
-                );
-            }
-            self.descriptors.insert(descriptor.name.clone(), descriptor);
-        }
-
-        for state in uplink.parse_states() {
-            let Some(descriptor) = self.descriptors.get(&state.name) else {
-                warn!(
-                    device_id = %self.device_id,
-                    device = %state.name,
-                    "上报了未声明能力的设备状态，跳过"
-                );
-                continue;
-            };
-            let declared = descriptor.derived_properties();
-            let mut accepted: BTreeMap<String, Value> = BTreeMap::new();
-            for (prop, value) in state.state {
-                match declared.get(&prop) {
-                    Some(field) if field.accepts(&value) => {
-                        accepted.insert(prop, value);
-                    }
-                    Some(_) => warn!(
-                        device_id = %self.device_id,
-                        device = %state.name,
-                        property = %prop,
-                        "状态值类型与描述不符，跳过"
-                    ),
-                    None => warn!(
-                        device_id = %self.device_id,
-                        device = %state.name,
-                        property = %prop,
-                        "状态属性未在描述中声明，跳过"
-                    ),
-                }
-            }
-            if accepted.is_empty() {
-                continue;
-            }
-            self.device_states
-                .insert(state.name.clone(), accepted.clone());
-            if let Some(waiters) = self.pending_iot.remove(&state.name) {
-                let payload = serde_json::json!({"name": state.name, "state": accepted});
-                for tx in waiters {
-                    let _ = tx.send(Ok(payload.clone()));
-                }
-            }
-        }
+    pub fn on_listen_start(&mut self, generation: u64) {
+        self.generation = generation;
+        self.state = next_state(self.state, SessionEvent::ListenStart);
+        self.stop_window_deadline = None;
+        self.vad.reset();
     }
 
-    /// 处理上行 `mcp`（设备对 JSON-RPC 的响应）。返回需要补发给设备的帧（仅翻页）。
-    pub fn handle_mcp_message(&mut self, payload: &Value) -> Vec<ServerMessage> {
-        let id = payload.get("id").and_then(Value::as_u64);
-        match id {
-            Some(1) => {
-                let info = &payload["result"]["serverInfo"];
-                info!(
-                    device_id = %self.device_id,
-                    name = info["name"].as_str().unwrap_or(""),
-                    version = info["version"].as_str().unwrap_or(""),
-                    "设备 MCP 初始化完成"
-                );
-                Vec::new()
-            }
-            Some(MCP_TOOLS_LIST_ID) => {
-                let tools = payload["result"]["tools"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let mut added = 0usize;
-                for tool in &tools {
-                    if let Some(decl) = McpToolDecl::from_value(tool) {
-                        self.tools.register_mcp(&decl);
-                        added += 1;
-                    }
-                }
-                info!(device_id = %self.device_id, tools = added, "设备 MCP 工具列表已注册");
-                match payload["result"]["nextCursor"].as_str() {
-                    // 上游翻页固定复用 id=2 并带 cursor
-                    Some(cursor) if !cursor.is_empty() => vec![ServerMessage::jsonrpc(
-                        JsonRpc::tools_list_page(MCP_TOOLS_LIST_ID, cursor),
-                    )],
-                    _ => Vec::new(),
-                }
-            }
-            Some(call_id) if call_id >= MCP_TOOLS_CALL_ID_BASE => {
-                let Some(tx) = self.pending.remove(&call_id) else {
-                    warn!(
-                        device_id = %self.device_id,
-                        id = call_id,
-                        "mcp 回执没有匹配的在途调用"
-                    );
-                    return Vec::new();
-                };
-                if let Some(error) = payload.get("error") {
-                    let _ = tx.send(Err(format!("MCP错误: {error}")));
-                } else {
-                    let _ = tx.send(Ok(payload.get("result").cloned().unwrap_or(Value::Null)));
-                }
-                Vec::new()
-            }
-            _ => {
-                debug!(
-                    device_id = %self.device_id,
-                    method = payload["method"].as_str().unwrap_or("?"),
-                    "mcp 消息无匹配处理分支，仅记录"
-                );
-                Vec::new()
-            }
-        }
-    }
-
-    /// 执行一次 LLM 工具调用：白名单校验 → 生成下行帧 → 登记在途等待。
-    ///
-    /// 未知工具直接返回错误结果且 `outbound` 为空（验收第 2 条）。
-    pub fn execute_tool_call(&mut self, call: &ToolCall) -> ToolExecution {
-        let Some(route) = self.tools.route(&call.name).cloned() else {
-            warn!(
-                device_id = %self.device_id,
-                tool = %call.name,
-                "未在设备能力白名单中的工具，拒绝执行"
+    /// `listen stop`：当前句立即收尾并驱动一轮 LLM/TTS，同时开启上行收尾窗口，
+    /// 窗口内继续接纳在途音频帧（不依赖服务端 VAD 是否已经切句）。
+    pub async fn on_listen_stop(
+        &mut self,
+        token: &AbortToken,
+        sink: &mut dyn SessionSink,
+    ) -> Result<()> {
+        if self.state != SessionState::Listening {
+            debug!(
+                state = ?self.state,
+                "非 Listening 状态收到 listen stop，忽略 ASR 收尾"
             );
-            return ToolExecution {
-                outbound: Vec::new(),
-                outcome: ToolOutcome::Ready(tool_error(format!("unknown tool: {}", call.name))),
+            return Ok(());
+        }
+        self.finalize_asr(token, sink).await?;
+        // 收尾窗口从「本轮 LLM/TTS 完成、actor 重新可处理命令」起算：
+        // 期间到达（或已排队）的在途帧仍能进入 VAD/ASR，不会被下行耗时挤掉。
+        self.stop_window_deadline = Some(Instant::now() + self.stop_window);
+        if self.state == SessionState::Listening {
+            self.state = next_state(self.state, SessionEvent::ListenStop);
+        }
+        Ok(())
+    }
+
+    /// 收尾窗口到期：关闭上行通道并回到 Idle。
+    pub fn close_stop_window(&mut self) {
+        if self.stop_window_deadline.take().is_some() {
+            self.state = SessionState::Idle;
+            self.vad.reset();
+        }
+    }
+
+    pub fn stop_window_deadline(&self) -> Option<Instant> {
+        self.stop_window_deadline
+    }
+
+    pub async fn abort(&mut self, generation: u64, sink: &mut dyn SessionSink) -> Result<()> {
+        self.generation = generation;
+        self.state = next_state(self.state, SessionEvent::Abort);
+        self.stop_window_deadline = None;
+        self.vad.reset();
+        // 上游 abortHandler.py:9-19：清队列后补一条 `tts stop`，设备靠它结束播放态。
+        self.emit(
+            sink,
+            generation,
+            OutputPayload::Text(ServerMessage::Tts(Tts {
+                state: TtsState::Stop,
+                text: None,
+                session_id: Some(self.session_id.clone()),
+            })),
+        )
+        .await
+    }
+
+    /// 处理一个设备二进制帧：按协商版本解析 → 解码 → VAD → ASR，句尾触发一轮 LLM/TTS。
+    pub async fn push_frame(
+        &mut self,
+        buf: &[u8],
+        token: &AbortToken,
+        sink: &mut dyn SessionSink,
+    ) -> Result<()> {
+        let accepting =
+            self.state == SessionState::Listening || self.stop_window_deadline.is_some();
+        if !accepting {
+            debug!(
+                state = ?self.state,
+                len = buf.len(),
+                "非 Listening 且无 stop 收尾窗口，丢弃上行音频帧"
+            );
+            return Ok(());
+        }
+        let frame =
+            AudioFrame::parse(self.version, buf).map_err(|e| Error::Protocol(e.to_string()))?;
+        if frame.kind != TYPE_AUDIO {
+            debug!(kind = frame.kind, "非音频类型的二进制帧，忽略");
+            return Ok(());
+        }
+        let pcm = self.decoder.decode(frame.payload)?;
+        let (_speech, segment_end) = self.vad.push(&pcm)?;
+        let _ = self.asr.feed(&pcm).await?;
+        // 收尾窗口内只接纳在途帧，不再发起新的一轮对话。
+        if segment_end
+            && self.state == SessionState::Listening
+            && self.stop_window_deadline.is_none()
+        {
+            self.finalize_asr(token, sink).await?;
+        }
+        Ok(())
+    }
+
+    async fn finalize_asr(&mut self, token: &AbortToken, sink: &mut dyn SessionSink) -> Result<()> {
+        match self.asr.finish().await? {
+            Some(text) if !text.trim().is_empty() => self.run_turn(text, token, sink).await,
+            Some(_) => {
+                debug!("ASR 收尾返回空文本，忽略");
+                Ok(())
+            }
+            None => {
+                debug!("ASR 收尾无文本，忽略");
+                Ok(())
+            }
+        }
+    }
+
+    async fn run_turn(
+        &mut self,
+        text: String,
+        token: &AbortToken,
+        sink: &mut dyn SessionSink,
+    ) -> Result<()> {
+        let generation = self.generation;
+        if token.is_aborted(generation) || self.state == SessionState::Idle {
+            return Ok(());
+        }
+
+        // 下行展示清洗：speaker JSON 只取 content，并剥除首尾标点/emoji
+        // （上游 sendAudioHandle.py:318-347、textUtils.py:31-83）。
+        // 清洗后为空（纯标点/空白/emoji）说明本轮无可展示内容，整轮跳过，
+        // 避免下发空 stt 与空轮次触发的 LLM/TTS；原文只用于历史与 LLM 输入。
+        let display_text = text::sanitize_stt_text(&text);
+        if display_text.is_empty() {
+            debug!(raw = %text, "stt 清洗后为空，跳过本轮，不下发 stt/tts");
+            return Ok(());
+        }
+
+        self.state = next_state(self.state, SessionEvent::Utterance);
+        self.emit(
+            sink,
+            generation,
+            OutputPayload::Text(ServerMessage::Stt(TextPayload {
+                text: Some(display_text),
+                session_id: Some(self.session_id.clone()),
+            })),
+        )
+        .await?;
+
+        self.history.push(Message::user(text));
+        let history = self.history.clone();
+        let mut stream = self.llm.stream(SYSTEM_PROMPT, &history, &[]).await?;
+
+        let mut first_audio = true;
+        let mut assistant_text = String::new();
+        loop {
+            if token.is_aborted(generation) {
+                return Ok(());
+            }
+            let Some(chunk) = stream.next_chunk().await? else {
+                break;
             };
-        };
+            match chunk {
+                LlmChunk::Text(sentence) => {
+                    if token.is_aborted(generation) {
+                        return Ok(());
+                    }
+                    if first_audio {
+                        self.state = next_state(self.state, SessionEvent::FirstAudio);
+                        self.emit(
+                            sink,
+                            generation,
+                            OutputPayload::Text(ServerMessage::Tts(Tts {
+                                state: TtsState::Start,
+                                text: None,
+                                session_id: Some(self.session_id.clone()),
+                            })),
+                        )
+                        .await?;
+                        first_audio = false;
+                    }
+                    self.emit(
+                        sink,
+                        generation,
+                        OutputPayload::Text(ServerMessage::Tts(Tts {
+                            state: TtsState::SentenceStart,
+                            // 上游 send_tts_message 对 text 一律 check_emoji（去全部 emoji 与换行），
+                            // 合成仍用原句，见 docs/knowledge/02 §9.10。
+                            text: Some(text::strip_emoji(&sentence)),
+                            session_id: Some(self.session_id.clone()),
+                        })),
+                    )
+                    .await?;
+                    let frames = self.tts.synthesize(&sentence, None).await?;
+                    for frame in frames {
+                        if token.is_aborted(generation) {
+                            return Ok(());
+                        }
+                        self.emit(
+                            sink,
+                            generation,
+                            OutputPayload::Audio(self.encode_audio(&frame)),
+                        )
+                        .await?;
+                        self.timestamp_ms = self
+                            .timestamp_ms
+                            .wrapping_add(self.audio_params.frame_duration);
+                    }
+                    // `sentence_end` 服务端从不发送（docs/knowledge/02 §6、§9.10），
+                    // 仅设备/digital-human 客户端解析，Rust 服务端不得主动下发。
+                    assistant_text.push_str(&sentence);
+                }
+                LlmChunk::ToolCall(_) => {}
+                LlmChunk::Done => break,
+            }
+        }
 
-        match route {
-            ToolRoute::Iot { device, method } => {
-                let parameters = match &call.arguments {
-                    Value::Object(map) if !map.is_empty() => Some(call.arguments.clone()),
-                    _ => None,
-                };
-                let downlink = ServerMessage::Iot(IotDownlink {
-                    commands: vec![IotCommand {
-                        name: device.clone(),
-                        method,
-                        parameters,
-                    }],
-                });
-                let (tx, rx) = oneshot::channel();
-                self.pending_iot.entry(device).or_default().push(tx);
-                ToolExecution {
-                    outbound: vec![downlink],
-                    outcome: ToolOutcome::Waiting(PendingToolCall { rx }),
-                }
-            }
-            ToolRoute::Mcp { name } => {
-                let id = self.next_call_id;
-                self.next_call_id += 1;
-                let frame =
-                    ServerMessage::jsonrpc(JsonRpc::tools_call(id, &name, call.arguments.clone()));
-                let (tx, rx) = oneshot::channel();
-                self.pending.insert(id, tx);
-                ToolExecution {
-                    outbound: vec![frame],
-                    outcome: ToolOutcome::Waiting(PendingToolCall { rx }),
-                }
-            }
+        if first_audio {
+            self.state = next_state(self.state, SessionEvent::TurnDone);
+            return Ok(());
+        }
+
+        self.emit(
+            sink,
+            generation,
+            OutputPayload::Text(ServerMessage::Tts(Tts {
+                state: TtsState::Stop,
+                text: None,
+                session_id: Some(self.session_id.clone()),
+            })),
+        )
+        .await?;
+        self.history
+            .push(Message::new(Role::Assistant, assistant_text));
+        self.state = next_state(self.state, SessionEvent::TurnDone);
+        Ok(())
+    }
+
+    fn encode_audio(&self, payload: &[u8]) -> Vec<u8> {
+        match self.version {
+            ProtocolVersion::V1 => payload.to_vec(),
+            ProtocolVersion::V2 => AudioFrame::encode_v2(TYPE_AUDIO, self.timestamp_ms, payload),
+            ProtocolVersion::V3 => AudioFrame::encode_v3(TYPE_AUDIO, payload),
         }
     }
 
-    /// 连接断开时清理在途调用：所有等待者收到「连接已关闭」，避免调用方永久挂起。
-    pub fn close(&mut self) {
-        for (_, tx) in std::mem::take(&mut self.pending) {
-            let _ = tx.send(Err("connection closed".into()));
-        }
-        for (_, waiters) in std::mem::take(&mut self.pending_iot) {
-            for tx in waiters {
-                let _ = tx.send(Err("connection closed".into()));
+    async fn emit(
+        &self,
+        sink: &mut dyn SessionSink,
+        generation: u64,
+        payload: OutputPayload,
+    ) -> Result<()> {
+        sink.publish(SessionOutput {
+            generation,
+            payload,
+        })
+        .await
+    }
+}
+
+pub enum SessionCommand {
+    ListenStart,
+    ListenStop,
+    Abort,
+    Audio(Vec<u8>),
+}
+
+/// 启动一个会话 actor，返回命令发送端与输出接收端。
+pub fn spawn_session(
+    providers: ProviderBundle,
+    audio_params: AudioParams,
+    version: ProtocolVersion,
+    session_id: String,
+    stop_window: Duration,
+    token: AbortToken,
+) -> (mpsc::Sender<SessionCommand>, mpsc::Receiver<SessionOutput>) {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(64);
+    let (out_tx, out_rx) = mpsc::channel::<SessionOutput>(128);
+
+    tokio::spawn(async move {
+        let mut session =
+            VoiceSession::new(providers, audio_params, version, session_id, stop_window);
+        let mut sink = ChannelSink { tx: out_tx };
+        loop {
+            let deadline = session
+                .stop_window_deadline()
+                .map(tokio::time::Instant::from_std);
+            let timer = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    match cmd {
+                        SessionCommand::ListenStart => session.on_listen_start(token.generation()),
+                        SessionCommand::ListenStop => {
+                            if let Err(e) = session.on_listen_stop(&token, &mut sink).await {
+                                warn!(error = %e, "listen stop 收尾失败");
+                            }
+                        }
+                        SessionCommand::Abort => {
+                            if let Err(e) = session.abort(token.generation(), &mut sink).await {
+                                warn!(error = %e, "abort 处理失败");
+                            }
+                        }
+                        SessionCommand::Audio(buf) => {
+                            if let Err(e) = session.push_frame(&buf, &token, &mut sink).await {
+                                warn!(error = %e, "音频帧处理失败");
+                            }
+                        }
+                    }
+                }
+                _ = timer => session.close_stop_window(),
             }
         }
-    }
+    });
+
+    (cmd_tx, out_rx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xz_provider::codec::PcmLeCodec;
+    use xz_provider::fixtures::{EnergyVad, FixtureAsr, FixtureLlm, FixtureTts};
 
-    fn descriptors() -> IotUplink {
-        serde_json::from_value(serde_json::json!({
-            "descriptors": [
-                {
-                    "name": "speaker",
-                    "description": "扬声器",
-                    "properties": {"volume": {"description": "音量", "type": "number"}},
-                    "methods": {"set_volume": {
-                        "description": "设置音量",
-                        "parameters": {"volume": {"description": "0-100", "type": "number"}}
-                    }}
-                },
-                {
-                    "name": "lamp",
-                    "description": "台灯",
-                    "methods": {"set_power": {
-                        "description": "开关灯",
-                        "parameters": {"on": {"description": "是否打开", "type": "boolean"}}
-                    }}
-                }
-            ]
-        }))
-        .unwrap()
+    fn params() -> AudioParams {
+        AudioParams {
+            sample_rate: 16000,
+            channels: 1,
+            frame_duration: 40,
+            format: "opus".into(),
+        }
     }
 
-    fn session_with_two_capabilities() -> WsSession {
-        let mut session = WsSession::new("aa:bb:cc:dd:ee:ff");
-        session.handle_iot_uplink(&descriptors());
-        session
+    fn bundle() -> ProviderBundle {
+        ProviderBundle {
+            codec: Box::new(PcmLeCodec),
+            vad: Box::new(EnergyVad::from_entry(&fixture_entry(
+                "VAD",
+                serde_json::json!({"silence_frames": 3}),
+            ))),
+            asr: Box::new(FixtureAsr::from_entry(&fixture_entry(
+                "ASR",
+                serde_json::json!({"text": "你好，我是小鸿。"}),
+            ))),
+            llm: Box::new(FixtureLlm::from_entry(&fixture_entry(
+                "LLM",
+                serde_json::json!({"chunks": ["你好，", "我是小智。"]}),
+            ))),
+            tts: Box::new(FixtureTts::from_entry(&fixture_entry(
+                "TTS",
+                serde_json::json!({"frames_per_sentence": 2, "frame_size": 8}),
+            ))),
+        }
     }
 
-    /// 验收第 1 条：设备声明 2 个 IoT 能力 → LLM 请求里出现对应 2 个 ToolSpec。
+    fn fixture_entry(_name: &str, extra: serde_json::Value) -> xz_core::config::ProviderEntry {
+        xz_core::config::ProviderEntry {
+            r#type: "fixture".into(),
+            extra: extra.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn session(stop_window: Duration) -> VoiceSession {
+        session_with(params(), ProtocolVersion::V2, stop_window)
+    }
+
+    fn session_with(
+        params: AudioParams,
+        version: ProtocolVersion,
+        stop_window: Duration,
+    ) -> VoiceSession {
+        VoiceSession::new(bundle(), params, version, "sess-1".into(), stop_window)
+    }
+
+    #[derive(Default)]
+    struct CollectSink {
+        outputs: Vec<SessionOutput>,
+    }
+
+    #[async_trait]
+    impl SessionSink for CollectSink {
+        async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+            self.outputs.push(out);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn two_declared_capabilities_generate_two_tool_specs() {
-        let session = session_with_two_capabilities();
-        let specs = session.tool_specs();
-        assert_eq!(specs.len(), 2, "{specs:#?}");
-
-        let speaker = &specs[0];
-        assert_eq!(speaker.name, "speaker_set_volume");
-        assert_eq!(speaker.description, "设置音量");
-        assert_eq!(
-            speaker.parameters,
-            serde_json::json!({
-                "type": "object",
-                "properties": {"volume": {"type": "number", "description": "0-100"}},
-                "required": ["volume"]
-            })
-        );
-
-        let lamp = &specs[1];
-        assert_eq!(lamp.name, "lamp_set_power");
-        assert_eq!(lamp.parameters["properties"]["on"]["type"], "boolean");
-        assert_eq!(lamp.parameters["type"], "object");
+    fn state_machine_follows_idle_listening_thinking_speaking() {
+        let s = SessionState::Idle;
+        let s = next_state(s, SessionEvent::ListenStart);
+        assert_eq!(s, SessionState::Listening);
+        let s = next_state(s, SessionEvent::Utterance);
+        assert_eq!(s, SessionState::Thinking);
+        let s = next_state(s, SessionEvent::FirstAudio);
+        assert_eq!(s, SessionState::Speaking);
+        let s = next_state(s, SessionEvent::TurnDone);
+        assert_eq!(s, SessionState::Idle);
     }
 
-    /// 验收第 2 条：`tools/call` 未知工具 → 返回 error，且不产生下行成功帧。
     #[test]
-    fn unknown_tool_call_returns_error_without_outbound_frames() {
-        let mut session = session_with_two_capabilities();
-        let call = ToolCall {
-            id: "call_x".into(),
-            name: "speaker_explode".into(),
-            arguments: serde_json::json!({}),
-        };
-        let exec = session.execute_tool_call(&call);
-        assert!(exec.outbound.is_empty(), "未知工具不得下发任何帧");
-        let ToolOutcome::Ready(value) = exec.outcome else {
-            panic!("未知工具必须立即返回错误");
-        };
-        assert_eq!(value["success"], false);
-        assert_eq!(value["error"], "unknown tool: speaker_explode");
+    fn abort_forces_idle_from_any_state() {
+        for state in [
+            SessionState::Idle,
+            SessionState::Listening,
+            SessionState::Thinking,
+            SessionState::Speaking,
+        ] {
+            assert_eq!(next_state(state, SessionEvent::Abort), SessionState::Idle);
+        }
     }
 
-    /// iot 调用：下发 `commands`，设备回 states 后完成；帧内不得带 success/payload。
+    /// 构造最小 WAV（16kHz/16bit/单声道），供集成测试验证「wav 样本 → 文本/音频帧」。
+    fn wav_bytes(speech_frames: usize, silence_frames: usize) -> Vec<u8> {
+        let samples_per_frame = params().samples_per_frame();
+        let mut pcm: Vec<i16> = Vec::new();
+        for _ in 0..speech_frames {
+            pcm.extend(vec![1200i16; samples_per_frame]);
+        }
+        for _ in 0..silence_frames {
+            pcm.extend(vec![0i16; samples_per_frame]);
+        }
+        let data_len = (pcm.len() * 2) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16000u32.to_le_bytes());
+        out.extend_from_slice(&32000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for s in pcm {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn wav_to_pcm(wav: &[u8]) -> Vec<i16> {
+        wav[44..]
+            .chunks(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    }
+
+    fn frame_bytes(amplitude: i16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for _ in 0..params().samples_per_frame() {
+            payload.extend_from_slice(&amplitude.to_le_bytes());
+        }
+        AudioFrame::encode_v2(TYPE_AUDIO, 0, &payload)
+    }
+
     #[tokio::test]
-    async fn iot_tool_call_dispatches_command_and_resolves_on_states() {
-        let mut session = session_with_two_capabilities();
-        let call = ToolCall {
-            id: "call_1".into(),
-            name: "speaker_set_volume".into(),
-            arguments: serde_json::json!({"volume": 60}),
-        };
-        let exec = session.execute_tool_call(&call);
-        assert_eq!(exec.outbound.len(), 1);
-        let json = serde_json::to_value(&exec.outbound[0]).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "type": "iot",
-                "commands": [{"name": "speaker", "method": "set_volume", "parameters": {"volume": 60}}]
-            })
-        );
-        assert!(json.get("success").is_none(), "下行 iot 帧不得带 success");
-        assert!(json.get("payload").is_none(), "下行 iot 帧不得带 payload");
+    async fn wav_sample_drives_full_chain_with_v2_downlink_frames() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
 
-        let ToolOutcome::Waiting(pending) = exec.outcome else {
-            panic!("应等待设备回执");
-        };
-        // 设备回传状态
-        let states: IotUplink = serde_json::from_value(serde_json::json!({
-            "states": [{"name": "speaker", "state": {"volume": 60}}]
-        }))
-        .unwrap();
-        session.handle_iot_uplink(&states);
-
-        let result = pending.resolve(Duration::from_millis(50)).await;
-        assert_eq!(result["success"], true);
-        assert_eq!(result["result"]["state"]["volume"], 60);
-    }
-
-    /// 超时按失败处理，不得静默成功；超时常量与上游 30s 对齐。
-    #[tokio::test]
-    async fn iot_tool_call_times_out_as_failure() {
-        assert_eq!(TOOL_CALL_TIMEOUT, Duration::from_secs(30));
-        let mut session = session_with_two_capabilities();
-        let call = ToolCall {
-            id: "call_1".into(),
-            name: "lamp_set_power".into(),
-            arguments: serde_json::json!({"on": true}),
-        };
-        let ToolOutcome::Waiting(pending) = session.execute_tool_call(&call).outcome else {
-            panic!("应等待设备回执");
-        };
-        let result = pending.resolve(Duration::from_millis(20)).await;
-        assert_eq!(result["success"], false);
-        assert!(result["error"].as_str().unwrap().contains("timeout"));
-    }
-
-    /// 状态类型与描述不符时 warn + 跳过，不写入状态。
-    #[test]
-    fn mismatched_state_type_is_skipped() {
-        let mut session = session_with_two_capabilities();
-        let states: IotUplink = serde_json::from_value(serde_json::json!({
-            "states": [{"name": "speaker", "state": {"volume": "很大"}}]
-        }))
-        .unwrap();
-        session.handle_iot_uplink(&states);
-        assert!(!session.device_states.contains_key("speaker"));
-    }
-
-    /// hello 未声明 mcp 时不会注册 mcp 工具，也不会产生 mcp 帧（由 ws 层断言下发帧）。
-    #[test]
-    fn mcp_tools_list_registers_tools_and_follows_cursor() {
-        let mut session = WsSession::new("dev");
-        let frames = session.handle_mcp_message(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "result": {
-                "tools": [{
-                    "name": "get_weather",
-                    "description": "查询天气",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                        "required": ["city"]
-                    }
-                }],
-                "nextCursor": "page-2"
+        let wav = wav_bytes(4, 3);
+        let pcm = wav_to_pcm(&wav);
+        let mut sink = CollectSink::default();
+        let frame_len = params().samples_per_frame();
+        let mut ts = 0u32;
+        for chunk in pcm.chunks(frame_len) {
+            let mut payload = Vec::with_capacity(chunk.len() * 2);
+            for s in chunk {
+                payload.extend_from_slice(&s.to_le_bytes());
             }
-        }));
-        assert_eq!(session.tool_specs().len(), 1);
-        assert_eq!(session.tool_specs()[0].name, "get_weather");
-        assert_eq!(frames.len(), 1, "有 nextCursor 时必须继续翻页");
-        let v = serde_json::to_value(&frames[0]).unwrap();
-        assert_eq!(v["payload"]["id"], 2);
-        assert_eq!(v["payload"]["params"]["cursor"], "page-2");
-    }
+            let frame = AudioFrame::encode_v2(TYPE_AUDIO, ts, &payload);
+            session.push_frame(&frame, &token, &mut sink).await.unwrap();
+            ts += 40;
+        }
 
-    #[tokio::test]
-    async fn mcp_tool_call_uses_id_three_and_resolves_result() {
-        let mut session = WsSession::new("dev");
-        session.handle_mcp_message(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "result": {"tools": [{"name": "get weather", "description": "", "inputSchema": {"type": "object"}}]}
-        }));
-        let call = ToolCall {
-            id: "call_1".into(),
-            name: "get_weather".into(),
-            arguments: serde_json::json!({"city": "深圳"}),
-        };
-        let exec = session.execute_tool_call(&call);
-        let v = serde_json::to_value(&exec.outbound[0]).unwrap();
-        assert_eq!(v["type"], "mcp");
-        assert_eq!(v["payload"]["id"], 3);
-        assert_eq!(v["payload"]["params"]["name"], "get weather");
-        let ToolOutcome::Waiting(pending) = exec.outcome else {
-            panic!("应等待设备回执");
-        };
-        session.handle_mcp_message(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "result": {"content": [{"type": "text", "text": "晴"}]}
-        }));
-        let result = pending.resolve(Duration::from_millis(50)).await;
-        assert_eq!(result["success"], true);
-        assert_eq!(result["result"]["content"][0]["text"], "晴");
-        assert_eq!(session.next_call_id, 4, "id 必须自增");
-    }
-
-    #[test]
-    fn mcp_error_response_resolves_as_failure() {
-        let mut session = WsSession::new("dev");
-        let (tx, rx) = oneshot::channel();
-        session.pending.insert(3, tx);
-        session.handle_mcp_message(
-            &serde_json::json!({"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"nope"}}),
-        );
-        let err = rx.blocking_recv().unwrap();
-        assert!(
-            err.unwrap_err().starts_with("MCP错误"),
-            "mcp error 必须把在途调用以错误结束"
-        );
-    }
-
-    /// 同名工具（不同设备）不得互相覆盖：追加后缀且路由各自独立。
-    #[test]
-    fn duplicate_tool_names_get_suffix_and_stay_routed() {
-        let mut session = session_with_two_capabilities();
-        session.handle_mcp_message(&serde_json::json!({
-            "jsonrpc": "2.0", "id": 2,
-            "result": {"tools": [{"name": "speaker_set_volume"}]}
-        }));
-        let names: Vec<String> = session
-            .tool_specs()
+        let texts: Vec<&ServerMessage> = sink
+            .outputs
             .iter()
-            .map(|s| s.name.clone())
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Text(m) => Some(m),
+                _ => None,
+            })
             .collect();
-        assert_eq!(
-            names,
-            vec![
-                "speaker_set_volume",
-                "lamp_set_power",
-                "speaker_set_volume_2"
-            ]
-        );
-        assert!(matches!(
-            session.tools.route("speaker_set_volume_2"),
-            Some(ToolRoute::Mcp { .. })
+        assert!(texts.iter().any(
+            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿"))
         ));
+        assert!(texts
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Start)));
+        assert!(texts
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Stop)));
+
+        let audio: Vec<&Vec<u8>> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Audio(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audio.len(), 4, "两句 × 每句 2 帧");
+        for frame in audio {
+            let parsed = AudioFrame::parse_v2(frame).expect("下行必须是合法 v2 帧");
+            assert_eq!(parsed.version, ProtocolVersion::V2);
+            assert_eq!(parsed.kind, TYPE_AUDIO);
+            assert_eq!(parsed.payload.len(), 8);
+        }
+        assert_eq!(session.state, SessionState::Idle);
+
+        // 下行文本顺序：stt → tts start → 每句 sentence_start → 帧 → 下一句，末句后 tts stop。
+        let stt_pos = texts
+            .iter()
+            .position(|m| matches!(m, ServerMessage::Stt(_)))
+            .expect("必须有 stt");
+        let start_pos = texts
+            .iter()
+            .position(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Start))
+            .expect("必须有 tts start");
+        assert!(stt_pos < start_pos, "stt 必须在 tts start 之前");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(
+                    |m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceStart)
+                )
+                .count(),
+            2,
+            "两句应各有一次 sentence_start"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceEnd)),
+            "服务端不得下发 tts sentence_end（docs/knowledge/02 §9.10）"
+        );
+        assert!(
+            matches!(texts.last().copied(), Some(ServerMessage::Tts(t)) if t.state == TtsState::Stop),
+            "最后一条文本必须是 tts stop"
+        );
+
+        // 每句音频帧必须在该句 sentence_start 之后发出，且所有帧都落在两句之内。
+        let first_sentence_start = sink
+            .outputs
+            .iter()
+            .position(|o| {
+                matches!(
+                    &o.payload,
+                    OutputPayload::Text(ServerMessage::Tts(t)) if t.state == TtsState::SentenceStart
+                )
+            })
+            .expect("必须有 sentence_start");
+        let first_audio = sink
+            .outputs
+            .iter()
+            .position(|o| matches!(&o.payload, OutputPayload::Audio(_)))
+            .expect("必须有音频帧");
+        assert!(
+            first_sentence_start < first_audio,
+            "音频帧必须在该句 sentence_start 之后"
+        );
+    }
+
+    /// 下行帧时间戳按设备 hello 上报的 frame_duration 递增（24k/60ms 用例），不使用服务端默认。
+    #[tokio::test]
+    async fn downlink_timestamps_follow_device_frame_duration() {
+        let params = AudioParams {
+            sample_rate: 24000,
+            channels: 1,
+            frame_duration: 60,
+            format: "opus".into(),
+        };
+        let frame_len = params.samples_per_frame();
+        assert_eq!(frame_len, 1440);
+        let mut session = session_with(params, ProtocolVersion::V2, Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        for _ in 0..2 {
+            let mut payload = Vec::new();
+            for _ in 0..frame_len {
+                payload.extend_from_slice(&1200i16.to_le_bytes());
+            }
+            let frame = AudioFrame::encode_v2(TYPE_AUDIO, 0, &payload);
+            session.push_frame(&frame, &token, &mut sink).await.unwrap();
+        }
+        for _ in 0..3 {
+            let mut payload = Vec::new();
+            for _ in 0..frame_len {
+                payload.extend_from_slice(&0i16.to_le_bytes());
+            }
+            let frame = AudioFrame::encode_v2(TYPE_AUDIO, 0, &payload);
+            session.push_frame(&frame, &token, &mut sink).await.unwrap();
+        }
+        let timestamps: Vec<u32> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Audio(b) => {
+                    Some(AudioFrame::parse_v2(b).unwrap().timestamp_ms.unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(timestamps, vec![0, 60, 120, 180]);
+    }
+
+    /// abort 之后不得再下发任何二进制音频帧。
+    #[tokio::test]
+    async fn abort_prevents_further_binary_downlink() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+
+        let mut sink = CollectSink::default();
+        let speech = frame_bytes(1200);
+        session
+            .push_frame(&speech, &token, &mut sink)
+            .await
+            .unwrap();
+        assert!(sink.outputs.is_empty(), "句尾前不应有下行");
+
+        // abort 后句尾到达：不得产出任何文本或二进制帧
+        token.abort();
+        let before = sink.outputs.len();
+        for _ in 0..3 {
+            let silence = frame_bytes(0);
+            session
+                .push_frame(&silence, &token, &mut sink)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sink.outputs.len(),
+            before,
+            "abort 之后不得再有下行输出（含二进制音频帧）"
+        );
+        assert!(!sink.outputs[before..]
+            .iter()
+            .any(|o| matches!(o.payload, OutputPayload::Audio(_))));
+    }
+
+    /// 已在轮次中 abort：run_turn 在发出首个文本后即停止，不再发音频帧。
+    #[tokio::test]
+    async fn abort_mid_turn_stops_before_audio() {
+        struct AbortAfterTextSink {
+            token: AbortToken,
+            outputs: Vec<SessionOutput>,
+        }
+        #[async_trait]
+        impl SessionSink for AbortAfterTextSink {
+            async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+                let is_stt = matches!(out.payload, OutputPayload::Text(ServerMessage::Stt(_)));
+                self.outputs.push(out);
+                if is_stt {
+                    self.token.abort();
+                }
+                Ok(())
+            }
+        }
+
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = AbortAfterTextSink {
+            token: token.clone(),
+            outputs: Vec::new(),
+        };
+        session
+            .run_turn("你好".into(), &token, &mut sink)
+            .await
+            .unwrap();
+        assert!(
+            !sink
+                .outputs
+                .iter()
+                .any(|o| matches!(o.payload, OutputPayload::Audio(_))),
+            "abort 后不得有二进制音频帧"
+        );
+    }
+
+    /// 真机等价路径：设备本地 VAD 已切句、只发 `listen stop`，服务端也必须收尾出 stt/tts。
+    #[tokio::test]
+    async fn listen_stop_finalizes_asr_and_drives_turn_without_vad_end() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        // 纯上行语音帧，没有尾随静音，服务端 VAD 不会自行切句。
+        for _ in 0..4 {
+            session
+                .push_frame(&frame_bytes(1200), &token, &mut sink)
+                .await
+                .unwrap();
+        }
+        assert!(sink.outputs.is_empty(), "VAD 未切句前不应有下行");
+
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
+
+        let texts: Vec<&ServerMessage> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Text(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(
+            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿"))
+        ));
+        assert!(texts
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::Start)));
+        assert!(
+            matches!(texts.last().copied(), Some(ServerMessage::Tts(t)) if t.state == TtsState::Stop)
+        );
+        assert!(!texts
+            .iter()
+            .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceEnd)));
+    }
+
+    /// 会话级两侧夹具：指定 ASR 文本与 LLM 分片。
+    fn session_with_text(asr_text: &str, llm_chunks: serde_json::Value) -> VoiceSession {
+        let bundle = ProviderBundle {
+            codec: Box::new(PcmLeCodec),
+            vad: Box::new(EnergyVad::from_entry(&fixture_entry(
+                "VAD",
+                serde_json::json!({"silence_frames": 3}),
+            ))),
+            asr: Box::new(FixtureAsr::from_entry(&fixture_entry(
+                "ASR",
+                serde_json::json!({"text": asr_text}),
+            ))),
+            llm: Box::new(FixtureLlm::from_entry(&fixture_entry(
+                "LLM",
+                serde_json::json!({"chunks": llm_chunks}),
+            ))),
+            tts: Box::new(FixtureTts::from_entry(&fixture_entry(
+                "TTS",
+                serde_json::json!({"frames_per_sentence": 1, "frame_size": 8}),
+            ))),
+        };
+        VoiceSession::new(
+            bundle,
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            Duration::ZERO,
+        )
+    }
+
+    /// 契约 §9.9：stt.text 剥除首尾 emoji 与标点（上游 textUtils.py:31-83）。
+    #[tokio::test]
+    async fn stt_text_strips_leading_emoji_and_trailing_punctuation() {
+        let mut session = session_with_text("🙂你好，我是小鸿。", serde_json::json!(["好的。"]));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn("🙂你好，我是小鸿。".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let stt = sink
+            .outputs
+            .iter()
+            .find_map(|o| match &o.payload {
+                OutputPayload::Text(ServerMessage::Stt(t)) => Some(t.text.clone()),
+                _ => None,
+            })
+            .expect("必须下发 stt");
+        assert_eq!(stt.as_deref(), Some("你好，我是小鸿"));
+    }
+
+    /// 契约 §9.9：speaker JSON 只下发 content，且 content 仍做首尾清洗。
+    #[tokio::test]
+    async fn speaker_json_content_is_the_only_displayed_text() {
+        let raw = r#"{"speaker":"小明","content":"你好，我是小鸿。"}"#;
+        let mut session = session_with_text(raw, serde_json::json!(["好的。"]));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn(raw.into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let stt = sink
+            .outputs
+            .iter()
+            .find_map(|o| match &o.payload {
+                OutputPayload::Text(ServerMessage::Stt(t)) => Some(t.text.clone()),
+                _ => None,
+            })
+            .expect("必须下发 stt");
+        assert_eq!(stt.as_deref(), Some("你好，我是小鸿"));
+        assert!(
+            !stt.unwrap().contains("speaker"),
+            "speaker JSON 不得原样上屏"
+        );
+    }
+
+    /// 契约 §9.9：清洗后为空（纯标点/空白/emoji）→ 不下发空 stt，也不触发 LLM/TTS。
+    /// 注意上游标点集合不含 `？`，`。！？` 清洗后为 `？`（非空）——见 `text` 模块单测。
+    #[tokio::test]
+    async fn punctuation_only_asr_skips_turn_without_stt_or_tts() {
+        for raw in ["。！，", "\"  \"", "🙂"] {
+            let mut session = session_with_text(raw, serde_json::json!(["不应出现。"]));
+            let token = AbortToken::new();
+            session.on_listen_start(token.generation());
+            let mut sink = CollectSink::default();
+            session
+                .run_turn(raw.into(), &token, &mut sink)
+                .await
+                .unwrap();
+            assert!(sink.outputs.is_empty(), "raw={raw:?} 不得产生任何下行");
+            assert_eq!(session.state, SessionState::Listening, "空轮次不得推进状态");
+        }
+    }
+
+    /// 契约 §9.10：sentence_start.text 删除全部 emoji 与换行（上游 check_emoji），
+    /// 但 TTS 合成仍使用原句。
+    #[tokio::test]
+    async fn sentence_start_text_strips_all_emoji() {
+        let mut session = session_with_text(
+            "讲个笑话。",
+            serde_json::json!(["第一句🙂\n", "第二句😭。"]),
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn("讲个笑话。".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let sentence_texts: Vec<Option<&str>> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Text(ServerMessage::Tts(t))
+                    if t.state == TtsState::SentenceStart =>
+                {
+                    Some(t.text.as_deref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sentence_texts, vec![Some("第一句"), Some("第二句。")]);
+    }
+
+    struct CountingAsr {
+        samples: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl xz_provider::Asr for CountingAsr {
+        async fn feed(&mut self, pcm: &[i16]) -> Result<Option<String>> {
+            self.samples
+                .fetch_add(pcm.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+        async fn finish(&mut self) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn sample_rate(&self) -> u32 {
+            16000
+        }
+    }
+
+    fn counting_bundle(samples: Arc<std::sync::atomic::AtomicUsize>) -> ProviderBundle {
+        ProviderBundle {
+            codec: Box::new(PcmLeCodec),
+            vad: Box::new(EnergyVad::from_entry(&fixture_entry(
+                "VAD",
+                serde_json::json!({"silence_frames": 3}),
+            ))),
+            asr: Box::new(CountingAsr { samples }),
+            llm: Box::new(FixtureLlm::from_entry(&fixture_entry(
+                "LLM",
+                serde_json::json!({}),
+            ))),
+            tts: Box::new(FixtureTts::from_entry(&fixture_entry(
+                "TTS",
+                serde_json::json!({}),
+            ))),
+        }
+    }
+
+    /// stop 收尾窗口内到达的在途帧必须继续喂给 ASR，不得静默丢弃。
+    #[tokio::test]
+    async fn inflight_frames_within_stop_window_are_fed_to_asr() {
+        let samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut session = VoiceSession::new(
+            counting_bundle(samples.clone()),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            Duration::from_millis(200),
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        session
+            .push_frame(&frame_bytes(1200), &token, &mut sink)
+            .await
+            .unwrap();
+        session.on_listen_stop(&token, &mut sink).await.unwrap();
+        assert_eq!(session.state, SessionState::Idle);
+        let before = samples.load(std::sync::atomic::Ordering::SeqCst);
+
+        // stop 之后、窗口到期前到达的两帧属于在途音频。
+        for _ in 0..2 {
+            session
+                .push_frame(&frame_bytes(1200), &token, &mut sink)
+                .await
+                .unwrap();
+        }
+        let after = samples.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            after - before,
+            2 * params().samples_per_frame(),
+            "窗口内每帧都必须进入 ASR"
+        );
+
+        session.close_stop_window();
+        session
+            .push_frame(&frame_bytes(1200), &token, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(
+            samples.load(std::sync::atomic::Ordering::SeqCst),
+            after,
+            "窗口到期后的帧必须被丢弃"
+        );
     }
 
     #[test]
-    fn sanitize_keeps_openai_function_name_legal() {
-        assert_eq!(sanitize_tool_name("get weather"), "get_weather");
-        assert_eq!(sanitize_tool_name("9 lives!"), "tool_9_lives_");
-        assert_eq!(sanitize_tool_name(""), "tool");
+    fn default_stop_window_is_at_least_200ms() {
+        assert!(STOP_UPLINK_WINDOW >= Duration::from_millis(200));
+    }
+
+    /// abort 清队列后必须用新代次补发一条 `tts stop`（docs/knowledge/02 §9.8）。
+    #[tokio::test]
+    async fn abort_emits_tts_stop_with_current_generation() {
+        let mut session = session(Duration::ZERO);
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        token.abort();
+        let generation = token.generation();
+        session.abort(generation, &mut sink).await.unwrap();
+
+        assert_eq!(sink.outputs.len(), 1);
+        let out = &sink.outputs[0];
+        assert_eq!(out.generation, generation);
+        assert!(matches!(
+            &out.payload,
+            OutputPayload::Text(ServerMessage::Tts(t)) if t.state == TtsState::Stop
+        ));
+        assert!(!token.is_aborted(out.generation), "收尾帧必须使用当前代次");
+    }
+
+    /// 下行二进制帧必须按协商版本编码：v1 裸载荷 / v3 4 字节头。
+    #[test]
+    fn downlink_encodes_negotiated_version() {
+        let payload = vec![0xFCu8, 1, 2, 3];
+        let v1 = session_with(params(), ProtocolVersion::V1, Duration::ZERO);
+        assert_eq!(v1.encode_audio(&payload), payload, "v1 必须是裸载荷");
+        let v3 = session_with(params(), ProtocolVersion::V3, Duration::ZERO);
+        let encoded = v3.encode_audio(&payload);
+        let parsed = AudioFrame::parse_v3(&encoded).expect("v3 帧必须合法");
+        assert_eq!(parsed.kind, TYPE_AUDIO);
+        assert_eq!(parsed.payload, payload);
+        assert_eq!(encoded.len(), payload.len() + 4, "v3 头固定 4 字节");
     }
 }
