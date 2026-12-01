@@ -3,6 +3,8 @@ name: ci
 on:
   push:
     branches: [main]
+    # v* tag 触发镜像发布（PR 与 main push 只 build 不 push）
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -16,3 +18,83 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
+
+  # 镜像 job：PR/main 只验证镜像可构建；v* tag 才推送 ghcr.io。
+  # 前置条件：仓库 Actions 的 GITHUB_TOKEN 需具备 packages: write（见 docs/deploy/README.md）。
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha
+
+      - name: Build (and push only on v* tag)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          # push 与 load 不能同时为 true：tag 走推送，其余 ref 把镜像载入本地供冒烟。
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          load: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 冒烟：把刚构建的镜像真跑起来，用 tests/e2e/run.sh 验证
+      # healthz / OTA GET+POST / WS 握手，而不是只看 docker build 成功。
+      # 只在本地载入镜像的反（非 tag）ref 上执行；tag 已直接推送。
+      - name: Smoke-test built image
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -uo pipefail
+          cleanup() { docker rm -f xiaozhi-smoke >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          image="$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)"
+          echo "smoke image: ${image}"
+          docker run -d --name xiaozhi-smoke \
+            -p 8000:8000 -p 8003:8003 \
+            -v "$PWD/config:/app/config:ro" \
+            "$image" || { echo "::error::docker run 失败"; docker logs xiaozhi-smoke 2>&1 | tail -40; exit 1; }
+          ready=0
+          for _ in $(seq 1 20); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8003/healthz; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            # 日志要能在匿名可见的 check annotation 里读到，所以把多行压成 %0A。
+            diag="$( {
+              docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' xiaozhi-smoke
+              docker port xiaozhi-smoke
+              docker logs --tail 40 xiaozhi-smoke
+            } 2>&1)"
+            echo "容器未在 20s 内通过 /healthz" >&2
+            printf '%s\n' "$diag" >&2
+            echo "::error::smoke failed: ${diag//$'\n'/%0A}"
+            exit 1
+          fi
+          tests/e2e/run.sh

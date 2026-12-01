@@ -28,17 +28,22 @@ xiaozhi:
 
 close_connection_no_voice_time: 120
 
-# selected_module 的每个值都必须是同类节下真实存在的配置名；
+# 默认用 fixture provider（无需模型/密钥即可跑通端到端）；真实 provider 配置节
+# 也列在下方，切换时把 selected_module 对应项改成该配置名即可（如 VAD: SileroVAD）。
 # 指向不存在的名字时服务启动即失败（报错会列出可用配置名），不会静默回退默认值。
 selected_module:
-  VAD: SileroVAD
-  ASR: SherpaOnnx
-  LLM: OpenAICompat
-  TTS: EdgeTTS
+  VAD: FixtureVAD
+  ASR: FixtureASR
+  LLM: FixtureLLM
+  TTS: FixtureTTS
   Memory: nomem
   Intent: function_call
 
 VAD:
+  FixtureVAD:
+    type: fixture
+    threshold: 0.01
+    silence_frames: 3
   SileroVAD:
     type: silero
     # silero-vad 的 ONNX 模型（纯 Rust tract-onnx 推理），需预先放到该路径。
@@ -49,6 +54,10 @@ VAD:
     sample_rate: 16000
 
 ASR:
+  FixtureASR:
+    type: fixture
+    text: 你好，我是小鸿。
+    sample_rate: 16000
   SherpaOnnx:
     type: sherpa_onnx_local
     # 模型目录（至少含一个 .onnx 与 tokens.txt）；sherpa-onnx 引擎可执行文件按部署环境配置
@@ -58,6 +67,9 @@ ASR:
     sample_rate: 16000
 
 LLM:
+  FixtureLLM:
+    type: fixture
+    chunks: ["你好，", "我是小智。"]
   OpenAICompat:
     type: openai_compat
     base_url: https://api.openai.com/v1
@@ -65,6 +77,10 @@ LLM:
     model: gpt-4o-mini
 
 TTS:
+  FixtureTTS:
+    type: fixture
+    frames_per_sentence: 2
+    frame_size: 8
   EdgeTTS:
     type: edge
     voice: zh-CN-XiaoxiaoNeural

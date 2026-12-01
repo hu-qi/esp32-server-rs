@@ -21,7 +21,7 @@
 | A3 | **`Client-Id` 不按 MAC 形状校验** | 小鸿在小智系后台派生 UUID v4 形状的 `Client-Id`（`ota.c:168-220`）；服务端必须原样接受，不得拒绝、不得被 `Device-Id` 覆盖 | `xz_server::ota::tests::uuid_client_id_is_accepted_verbatim` |
 | A4 | **`websocket.url` 生成规则** | 配置了 `server.websocket`（且不是占位符 `你的…`、非空）时原样下发；否则按请求 `Host` + `server.port` 拼 `ws://{host}:{port}/xiaozhi/v1/` | `xz_server::ota::tests::configured_websocket_wins_unless_placeholder` |
 | A5 | **`server_time` 必须存在，且单位固定** | `{ timestamp: <Unix **毫秒**>, timezone_offset: <**分钟**，东八区 = 480> }`（上游 `ota_handler.py:224-227`：`time()*1000`、`时区小时*60`）。配置里 `server.timezone_offset: "+8"` 按小时解析并换算成分钟 | `xz_server::ota::tests::server_time_uses_milliseconds_and_minute_offset`、`xz_server::ota::tests::timezone_offset_is_converted_from_hours_to_minutes` |
-| A6 | **`firmware` 可选的强校验字段** | 存在 `firmware` 时：`version`/`url` 必填；`size` 为**正整数**、`sha256` 为 **64 位十六进制**，否则小鸿整包解析失败（`ota.c:568-602`）。未配置固件时不得输出 `firmware` 键 | `xz_protocol::ota::tests::firmware_check_response_carries_positive_size_and_64_hex_sha256`、`xz_protocol::ota::tests::firmware_upgrade_section_shape` |
+| A6 | **`firmware` 可选的强校验字段** | 存在 `firmware` 时：`version`/`url` 必填；`size` 为**正整数**、`sha256` 为 **64 位十六进制**。依据**仅第一代固件**（`xiaohong/src/ota/ota.c:568-602`，非法即整包失败）；SE 固件不解析该字段（`xiaohong-se/.../ota.c:603-613`），服务端按最严格一代校验。未配置固件时不得输出 `firmware` 键 | `xz_protocol::ota::tests::firmware_check_response_carries_positive_size_and_64_hex_sha256`、`xz_protocol::ota::tests::firmware_upgrade_section_shape` |
 | A7 | **未配置 MQTT 网关时不得出现 `mqtt` 键** | 出现 `mqtt` 会让设备按 MQTT 网关连接而失败。`mqtt` 仅在有网关配置时序列化（`skip_serializing_if = Option::is_none`） | `xz_protocol::ota::tests::empty_response_omits_absent_sections`、`xz_protocol::ota::tests::response_never_serializes_mqtt_without_gateway_config`、`xz_server::ota::tests::handle_ota_omits_mqtt_key_without_gateway`、`xz_server::tests::ota_route_serves_get_and_post_without_mqtt_key` |
 | A8 | **`websocket.version` 下发** | 小鸿固件读取该值并持久化，决定 WS 帧版本（1/2/3，见 §E）。配置项 `xiaozhi.websocket_protocol_version` 默认 1；**handler 总是显式下发**（`Some(默认值)`），因此设备拿到的版本与配置确定一致。模型层仍保留「未设置时省略」的行为，供未来按设备类型选择性下发的实现使用 | `xz_protocol::ota::tests::websocket_version_is_emitted_for_xiaohong`（模型层输出）、`xz_server::ota::tests::handle_ota_emits_configured_websocket_version`（handler 组装路径） |
 
@@ -106,6 +106,22 @@
 
 ---
 
+## G. 语音会话链路（VAD → ASR → LLM → TTS）
+
+状态机与会话编排实现于 `xz-server/src/session.rs`（对应上游 `core/connection.py`）。
+provider 能力边界在 `xz-provider`，协议编解码复用 `xz-protocol`。
+
+| ID | 契约 | 冻结内容 | 测试函数 |
+|---|---|---|---|
+| G1 | **状态机** | `Idle → Listening → Thinking → Speaking → Idle`；`listen start` 进 Listening，VAD 句尾进 Thinking，首个下行音频进 Speaking，`tts stop` 后回 Idle | `xz_server::session::tests::state_machine_follows_idle_listening_thinking_speaking` |
+| G2 | **abort 语义** | `abort` 从任意状态立即回 Idle；先清空旧代次已排队的下行，再自增代次使在途输出失效，随后用新代次补发一条 `tts stop`（`docs/knowledge/02 §9.8`；上游 `abortHandle.py:9-19`）。旧代次的所有下行（文本与二进制）都被丢弃 | `xz_server::session::tests::abort_forces_idle_from_any_state`、`xz_server::session::tests::abort_prevents_further_binary_downlink`、`xz_server::session::tests::abort_mid_turn_stops_before_audio`、`xz_server::session::tests::abort_emits_tts_stop_with_current_generation` |
+| G3 | **上行帧解析** | 用 OTA 协商的 `websocket.version` 调 `AudioFrame::parse`，不得按首字节嗅探；仅 `type=audio(0)` 进入 VAD/ASR；非 Listening 且不在 stop 收尾窗口内的帧丢弃时必须打 `debug!` 说明原因 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`（v2 用例）、`xz_server::session::tests::inflight_frames_within_stop_window_are_fed_to_asr` |
+| G4 | **下行音频帧** | 按协商版本编码：v1 裸 opus / v2 `encode_v2`（16B 头、单调 timestamp）/ v3 `encode_v3`；集成用例逐帧断言 v2 头合法，时间戳按 hello 的 `frame_duration` 递增 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::downlink_timestamps_follow_device_frame_duration`、`xz_server::session::tests::downlink_encodes_negotiated_version` |
+| G5 | **下行文本顺序** | 先 `stt{text}`，再 `tts start`，每句 `tts sentence_start` → 音频帧；**服务端不下发 `tts sentence_end`**（`docs/knowledge/02 §6、§9.10`）；整轮结束后立即发 `tts stop`，不做下行延迟 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
+| G6 | **provider 选择** | `selected_module.{VAD,ASR,LLM,TTS}` 缺失或配置名不存在时返回 `Error::Config` 并指明层与名称，不静默降级；选中 `type: fixture` 时启动告警，提示其不可用于真机 | `xz_provider::factory::tests::missing_selected_module_reports_layer_and_name`、`xz_provider::factory::tests::unknown_provider_name_reports_missing_config_section`、`xz_provider::factory::tests::builds_all_fixture_providers` |
+| G7 | **WAV/Opus 最小链路** | 1 个 16kHz/16bit/单声道 WAV 样本可驱动「帧进 → VAD 切句 → ASR 文本 → LLM 分片 → TTS 音频帧」；当前 VAD/ASR/TTS 为 fixture，真实实现另立 Provider Issue | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
+| G8 | **listen stop 收尾** | `Listening` 态收到 `listen stop` 必须立即 `asr.finish()` 并驱动一轮 LLM/TTS（不依赖服务端 VAD 句尾）；随后保留 ≥200ms 上行收尾窗口，窗口内继续喂 VAD/ASR 接纳在途帧，到期回 Idle（`docs/knowledge/02 §9.7`、`03 §8.1/§9.3`；设备依据 `agent_task.c:878-901`） | `xz_server::session::tests::listen_stop_finalizes_asr_and_drives_turn_without_vad_end`、`xz_server::session::tests::inflight_frames_within_stop_window_are_fed_to_asr`、`xz_server::session::tests::default_stop_window_is_at_least_200ms` |
+
 ## 验证方式（CI 门禁）
 
 ```bash
@@ -124,8 +140,8 @@ cargo fmt --all -- --check
 |---|---|---|
 | `xz-core` | 2 | 音频换算、配置解析 |
 | `xz-protocol` | 25 | OTA 响应模型、文本帧枚举、二进制帧头 |
-| `xz-provider` | 2 | provider 注册表（与协议契约无关，保留） |
-| `xz-server` | 17 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为 |
+| `xz-provider` | 9 | provider 注册表、codec、fixture、selected_module 选择 |
+| `xz-server` | 28 | 路由、OTA 请求头与响应、WS 握手/hello、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort |
 
 维护者改动任一契约条目时的步骤：
 

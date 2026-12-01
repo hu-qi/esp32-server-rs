@@ -162,7 +162,7 @@ xiaozhi:
 "#,
         )
         .unwrap();
-        AppState::new(std::sync::Arc::new(config))
+        AppState::new(config)
     }
 
     /// 契约 A7：OTA handler 在未配置 MQTT 网关时，响应 JSON 不含 `mqtt` 键。

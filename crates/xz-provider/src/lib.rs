@@ -9,11 +9,16 @@
 //! - 绝不返回 `Ok(None)` 静默跳过（验收项：未知配置名启动即失败）。
 
 pub mod asr;
+pub mod codec;
 pub mod config_ext;
+pub mod factory;
+pub mod fixtures;
 pub mod llm;
 pub mod registry;
 pub mod tts;
 pub mod vad;
+
+pub use factory::{build_session_providers, ProviderBundle};
 
 use async_trait::async_trait;
 use xz_core::config::Config;

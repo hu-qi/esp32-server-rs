@@ -1,0 +1,31 @@
+# 一键部署编排：`docker compose up -d`
+#
+# - 配置从 ./config 只读挂载到 /app/config，容器内路径与 command 显式一致
+#   （main.rs 取第一个 CLI 参数作为配置路径，不给就会去找 /app/config.yaml 而启动失败）
+# - 端口 8000=WS 对话通道、8003=OTA/HTTP(/healthz)
+# - 健康检查以 HTTP 200 为准，而不是"端口能连上"
+services:
+  xiaozhi:
+    image: ghcr.io/hu-qi/esp32-server-rs:latest
+    # 本地源码构建用：`docker compose up -d --build`
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: xiaozhi-rs
+    restart: unless-stopped
+    command: ["/app/config/config.yaml"]
+    ports:
+      - "8000:8000"
+      - "8003:8003"
+    volumes:
+      # 改配置后 `docker compose restart` 即可生效；容器内不可写，防止误改。
+      - ./config:/app/config:ro
+    environment:
+      RUST_LOG: info
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8003/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

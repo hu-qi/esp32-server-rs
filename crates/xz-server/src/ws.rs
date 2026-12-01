@@ -9,10 +9,15 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
+use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 use tracing::{debug, info, warn};
+use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Listen, ServerMessage};
 
+use crate::session::{
+    spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, STOP_UPLINK_WINDOW,
+};
 use crate::AppState;
 
 /// 缺 `device-id` 请求头时回给设备的文本。**逐字对齐上游** `core/websocket_server.py:99-102`：
@@ -52,45 +57,155 @@ pub async fn handle_ws(
 async fn session(mut socket: WebSocket, device_id: String, state: AppState) {
     info!(device_id = %device_id, "device connected");
     let idle = Duration::from_secs(state.config.close_connection_no_voice_time);
+    let abort = AbortToken::new();
+    let mut command_tx: Option<mpsc::Sender<SessionCommand>> = None;
+    let mut output_rx: Option<mpsc::Receiver<SessionOutput>> = None;
+    let mut session_id: Option<String> = None;
 
     loop {
-        let next = timeout(idle, socket.recv()).await;
-        let msg = match next {
-            Err(_) => {
-                info!(device_id = %device_id, "空闲超时，断开连接");
-                let _ = socket.send(Message::Close(None)).await;
-                return;
+        let out_fut = async {
+            match output_rx.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
             }
-            Ok(None) => return,
-            Ok(Some(Err(e))) => {
-                warn!(device_id = %device_id, error = %e, "读取失败");
-                return;
-            }
-            Ok(Some(Ok(m))) => m,
         };
 
-        match msg {
-            Message::Text(text) => {
-                let parsed: ClientMessage = match serde_json::from_str(&text) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!(device_id = %device_id, error = %e, raw = %text, "无法解析的文本帧");
-                        continue;
-                    }
-                };
-                if let Some(reply) = handle_client_message(&parsed, &state).await {
-                    let reply = serde_json::to_string(&reply).unwrap_or_default();
-                    if socket.send(Message::Text(reply.into())).await.is_err() {
+        tokio::select! {
+            recv = timeout(idle, socket.recv()) => {
+                let msg = match recv {
+                    Err(_) => {
+                        info!(device_id = %device_id, "空闲超时，断开连接");
+                        let _ = socket.send(Message::Close(None)).await;
                         return;
+                    }
+                    Ok(None) => return,
+                    Ok(Some(Err(e))) => {
+                        warn!(device_id = %device_id, error = %e, "读取失败");
+                        return;
+                    }
+                    Ok(Some(Ok(m))) => m,
+                };
+
+                match msg {
+                    Message::Text(text) => {
+                        let parsed: ClientMessage = match serde_json::from_str(&text) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!(device_id = %device_id, error = %e, raw = %text, "无法解析的文本帧");
+                                continue;
+                            }
+                        };
+
+                        if let ClientMessage::Listen(Listen { state: listen_state, .. }) = &parsed {
+                            if let Some(tx) = &command_tx {
+                                let cmd = match listen_state {
+                                    xz_protocol::json::ListenState::Start => Some(SessionCommand::ListenStart),
+                                    xz_protocol::json::ListenState::Stop => Some(SessionCommand::ListenStop),
+                                    _ => None,
+                                };
+                                if let Some(cmd) = cmd {
+                                    let _ = tx.send(cmd).await;
+                                }
+                            }
+                            continue;
+                        }
+
+                        if matches!(parsed, ClientMessage::Abort(_)) {
+                            // abort：先清空旧代次已排队的下行，再自增代次使在途输出失效，
+                            // 最后通知 actor。actor 会用新代次补发一条 `tts stop`
+                            // （docs/knowledge/02 §9.8），因此必须在自增前完成清队列，
+                            // 否则会把这唯一的收尾帧一并丢掉。
+                            if let Some(rx) = output_rx.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
+                            abort.abort();
+                            if let Some(tx) = &command_tx {
+                                let _ = tx.send(SessionCommand::Abort).await;
+                            }
+                            continue;
+                        }
+
+                        let reply = handle_client_message(&parsed, &state).await;
+                        let Some(reply) = reply else { continue };
+
+                        if let ServerMessage::Hello(hello) = &reply {
+                            if command_tx.is_none() {
+                                let params = hello
+                                    .audio_params
+                                    .clone()
+                                    .unwrap_or_else(|| state.config.xiaozhi.audio_params.clone());
+                                let version = match ProtocolVersion::from_wire(
+                                    state.config.xiaozhi.websocket_protocol_version,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        warn!(device_id = %device_id, error = %e, "配置的帧版本非法，断开连接");
+                                        let _ = socket.send(Message::Close(None)).await;
+                                        return;
+                                    }
+                                };
+                                let providers = match xz_provider::build_session_providers(&state.config) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        warn!(device_id = %device_id, error = %e, "provider 构建失败（检查 selected_module），断开连接");
+                                        let _ = socket.send(Message::Close(None)).await;
+                                        return;
+                                    }
+                                };
+                                let (tx, rx) = spawn_session(
+                                    providers,
+                                    params,
+                                    version,
+                                    hello.session_id.clone(),
+                                    STOP_UPLINK_WINDOW,
+                                    abort.clone(),
+                                );
+                                command_tx = Some(tx);
+                                output_rx = Some(rx);
+                                session_id = Some(hello.session_id.clone());
+                            }
+                        }
+
+                        if let Some(sid) = &session_id {
+                            debug!(device_id = %device_id, session_id = %sid, "会话已建立");
+                        }
+                        let reply = serde_json::to_string(&reply).unwrap_or_default();
+                        if socket.send(Message::Text(reply.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Message::Binary(buf) => {
+                        if let Some(tx) = &command_tx {
+                            if tx.send(SessionCommand::Audio(buf.to_vec())).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            debug!(device_id = %device_id, len = buf.len(), "hello 前的音频帧，忽略");
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            out = out_fut => {
+                let Some(out) = out else { continue };
+                if abort.is_aborted(out.generation) {
+                    continue;
+                }
+                match out.payload {
+                    OutputPayload::Text(message) => {
+                        let text = serde_json::to_string(&message).unwrap_or_default();
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    OutputPayload::Audio(frame) => {
+                        if socket.send(Message::Binary(frame.into())).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
-            Message::Binary(buf) => {
-                // 音频链路由 VAD/ASR pipeline 处理（见 Issue「音频链路接入」）。
-                debug!(device_id = %device_id, len = buf.len(), "收到音频帧");
-            }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
     info!(device_id = %device_id, "device disconnected");
@@ -153,12 +268,10 @@ fn uuid_like() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn cfg() -> Arc<xz_core::config::Config> {
-        std::sync::Arc::new(
-            serde_yaml::from_str::<xz_core::config::Config>(
-                r#"
+    fn cfg() -> xz_core::config::Config {
+        serde_yaml::from_str::<xz_core::config::Config>(
+            r#"
 server:
   ip: 127.0.0.1
   port: 8000
@@ -174,9 +287,8 @@ xiaozhi:
     frame_duration: 40
 close_connection_no_voice_time: 120
 "#,
-            )
-            .unwrap(),
         )
+        .unwrap()
     }
 
     #[tokio::test]
