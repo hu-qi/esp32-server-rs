@@ -4,6 +4,7 @@
 //! 并可选带 `firmware` 升级信息。设备端（小鸿 ota_http.c / ota.c）读的就是这些字段。
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct OtaResponse {
@@ -15,6 +16,56 @@ pub struct OtaResponse {
     pub websocket: Option<Websocket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mqtt: Option<Mqtt>,
+}
+
+impl OtaResponse {
+    /// 响应级校验：`firmware` 键存在时其内容必须能过 [`Firmware::validate`]。
+    ///
+    /// 设备的 `ota_parse_check_response` 遇到非法 `firmware.size`/`sha256` 会**整包解析失败**
+    /// （小鸿 `ota.c:568-602`），连 `websocket` 都拿不到 ⇒ 设备永久无法连上语音通道。
+    /// 因此下发前必须先过这道闸，宁可不下发固件也不能下发非法固件。
+    pub fn validate(&self) -> Result<(), FirmwareError> {
+        match &self.firmware {
+            Some(fw) => fw.validate(),
+            None => Ok(()),
+        }
+    }
+
+    /// 把非法 `firmware` 摘掉后返回自身（用于「配置有固件但字段不合法」时的安全回落）。
+    ///
+    /// 返回被摘掉的固件，便于调用方记录告警。
+    pub fn take_invalid_firmware(&mut self) -> Option<Firmware> {
+        match self.firmware.take() {
+            Some(fw) if fw.validate().is_err() => Some(fw),
+            Some(fw) => {
+                self.firmware = Some(fw);
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+/// `firmware` 字段校验失败的原因。
+///
+/// 逐条对应小鸿 `ota.c:568-602` 的解析约束：`version`/`url` 必填、
+/// `size` 必须是正整数、`sha256` 必须恰为 64 位十六进制。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FirmwareError {
+    #[error("firmware.version 不能为空")]
+    EmptyVersion,
+    #[error("firmware.url 不能为空")]
+    EmptyUrl,
+    #[error("firmware.size 缺失（设备要求正整数，缺省会导致整包解析失败）")]
+    MissingSize,
+    #[error("firmware.size 必须为正整数，实际为 0")]
+    ZeroSize,
+    #[error("firmware.sha256 缺失（设备要求 64 位十六进制）")]
+    MissingSha256,
+    #[error("firmware.sha256 长度必须为 64，实际为 {0}")]
+    Sha256Length(usize),
+    #[error("firmware.sha256 必须是十六进制字符")]
+    Sha256NotHex,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -42,6 +93,41 @@ pub struct Firmware {
     /// 固件 SHA-256，设备要求 64 位小写/大写十六进制（小鸿 `ota.c:568-602`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+}
+
+/// `firmware.sha256` 的合法长度：SHA-256 十六进制摘要的字符数。
+pub const SHA256_HEX_LEN: usize = 64;
+
+impl Firmware {
+    /// 校验固件条目是否满足设备端解析约束（小鸿 `ota.c:568-602`）。
+    ///
+    /// 逐条规则：`version`/`url` 非空；`size` 存在且 `> 0`；
+    /// `sha256` 存在、长度恰为 [`SHA256_HEX_LEN`]、且全是十六进制字符。
+    /// 任一条不满足，设备会**整包解析失败**——所以非法固件宁可不下发。
+    pub fn validate(&self) -> Result<(), FirmwareError> {
+        if self.version.trim().is_empty() {
+            return Err(FirmwareError::EmptyVersion);
+        }
+        if self.url.trim().is_empty() {
+            return Err(FirmwareError::EmptyUrl);
+        }
+        match self.size {
+            None => return Err(FirmwareError::MissingSize),
+            Some(0) => return Err(FirmwareError::ZeroSize),
+            Some(_) => {}
+        }
+        let sha = match self.sha256.as_deref() {
+            None => return Err(FirmwareError::MissingSha256),
+            Some(s) => s,
+        };
+        if sha.len() != SHA256_HEX_LEN {
+            return Err(FirmwareError::Sha256Length(sha.len()));
+        }
+        if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FirmwareError::Sha256NotHex);
+        }
+        Ok(())
+    }
 }
 
 /// MQTT 网关下发配置。client_id 规则为 `group_id@@@mac@@@mac`（见上游 ota_handler）。
@@ -196,5 +282,104 @@ mod tests {
             v["websocket"].get("version").is_none(),
             "未配置时不得输出 version 键"
         );
+    }
+
+    /// 合法 SHA-256（64 位十六进制），供校验用例复用。
+    const SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn valid_firmware() -> Firmware {
+        Firmware {
+            version: "3.0.2".into(),
+            url: "https://x/firmware/3.0.2_ota.bin".into(),
+            size: Some(1_048_576),
+            sha256: Some(SHA.into()),
+        }
+    }
+
+    /// 契约 A6（校验面）：合法固件必须通过 `validate()`。
+    #[test]
+    fn firmware_validate_accepts_positive_size_and_64_hex_sha256() {
+        assert_eq!(valid_firmware().validate(), Ok(()));
+        // 大写十六进制同样合法（设备按 isxdigit 判定）
+        let mut upper = valid_firmware();
+        upper.sha256 = Some(SHA.to_uppercase());
+        assert_eq!(upper.validate(), Ok(()));
+    }
+
+    /// 契约 A6（校验面）：`size` 必须是正整数，0 / 缺省都必须被拒绝。
+    #[test]
+    fn firmware_validate_rejects_non_positive_or_missing_size() {
+        let mut zero = valid_firmware();
+        zero.size = Some(0);
+        assert_eq!(zero.validate(), Err(FirmwareError::ZeroSize));
+
+        let mut missing = valid_firmware();
+        missing.size = None;
+        assert_eq!(missing.validate(), Err(FirmwareError::MissingSize));
+    }
+
+    /// 契约 A6（校验面）：`sha256` 必须恰 64 位且全为十六进制字符。
+    #[test]
+    fn firmware_validate_rejects_bad_sha256() {
+        let mut short = valid_firmware();
+        short.sha256 = Some(SHA[..62].to_string());
+        assert_eq!(short.validate(), Err(FirmwareError::Sha256Length(62)));
+
+        let mut long = valid_firmware();
+        long.sha256 = Some(format!("{SHA}00"));
+        assert_eq!(long.validate(), Err(FirmwareError::Sha256Length(66)));
+
+        // 长度对但含非 hex 字符（设备端会判定非法）
+        let mut non_hex = valid_firmware();
+        let mut bad = SHA.to_string();
+        bad.replace_range(0..1, "z");
+        non_hex.sha256 = Some(bad);
+        assert_eq!(non_hex.validate(), Err(FirmwareError::Sha256NotHex));
+
+        let mut missing = valid_firmware();
+        missing.sha256 = None;
+        assert_eq!(missing.validate(), Err(FirmwareError::MissingSha256));
+    }
+
+    #[test]
+    fn firmware_validate_rejects_empty_version_or_url() {
+        let mut no_version = valid_firmware();
+        no_version.version = "   ".into();
+        assert_eq!(no_version.validate(), Err(FirmwareError::EmptyVersion));
+
+        let mut no_url = valid_firmware();
+        no_url.url = String::new();
+        assert_eq!(no_url.validate(), Err(FirmwareError::EmptyUrl));
+    }
+
+    /// 契约 A6（响应面）：未配置固件时响应合法；配置了非法固件时必须能被摘除，
+    /// 避免下发导致设备整包解析失败、连 websocket 都拿不到。
+    #[test]
+    fn response_validation_and_invalid_firmware_removal() {
+        // 无固件 → 合法
+        assert_eq!(OtaResponse::default().validate(), Ok(()));
+
+        // 合法固件 → 合法且摘不掉
+        let mut ok = OtaResponse {
+            firmware: Some(valid_firmware()),
+            ..Default::default()
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        assert!(ok.take_invalid_firmware().is_none());
+        assert!(ok.firmware.is_some(), "合法固件不得被摘除");
+
+        // 非法固件 → 校验失败，且可被摘除（摘除后响应重新合法且无 firmware 键）
+        let mut bad = OtaResponse {
+            firmware: Some(Firmware {
+                size: Some(0),
+                ..valid_firmware()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(bad.validate(), Err(FirmwareError::ZeroSize));
+        assert!(bad.take_invalid_firmware().is_some());
+        assert_eq!(bad.validate(), Ok(()), "摘除后必须重新合法");
+        let v = serde_json::to_value(&bad).unwrap();
+        assert!(v.get("firmware").is_none(), "非法固件不得出现在响应里: {v}");
     }
 }

@@ -17,6 +17,8 @@ use xz_protocol::binary::{AudioFrame, ProtocolVersion, TYPE_AUDIO};
 use xz_protocol::json::{ServerMessage, TextPayload, Tts, TtsState};
 use xz_provider::{LlmChunk, Message, ProviderBundle, Role};
 
+use crate::text;
+
 /// `listen stop` 之后的上行收尾窗口。小鸿固件在 VAD 段结束时发 `listen stop`，
 /// 但最后 1~2 帧二进制可能仍在途；服务端不能收到 stop 就立即关闭音频通道
 /// （`docs/knowledge/03-xiaohong-device-integration.md` §8.1、§9.3；设备依据 `agent_task.c:878-901`）。
@@ -280,12 +282,22 @@ impl VoiceSession {
             return Ok(());
         }
 
+        // 下行展示清洗：speaker JSON 只取 content，并剥除首尾标点/emoji
+        // （上游 sendAudioHandle.py:318-347、textUtils.py:31-83）。
+        // 清洗后为空（纯标点/空白/emoji）说明本轮无可展示内容，整轮跳过，
+        // 避免下发空 stt 与空轮次触发的 LLM/TTS；原文只用于历史与 LLM 输入。
+        let display_text = text::sanitize_stt_text(&text);
+        if display_text.is_empty() {
+            debug!(raw = %text, "stt 清洗后为空，跳过本轮，不下发 stt/tts");
+            return Ok(());
+        }
+
         self.state = next_state(self.state, SessionEvent::Utterance);
         self.emit(
             sink,
             generation,
             OutputPayload::Text(ServerMessage::Stt(TextPayload {
-                text: Some(text.clone()),
+                text: Some(display_text),
                 session_id: Some(self.session_id.clone()),
             })),
         )
@@ -331,7 +343,9 @@ impl VoiceSession {
                         generation,
                         OutputPayload::Text(ServerMessage::Tts(Tts {
                             state: TtsState::SentenceStart,
-                            text: Some(sentence.clone()),
+                            // 上游 send_tts_message 对 text 一律 check_emoji（去全部 emoji 与换行），
+                            // 合成仍用原句，见 docs/knowledge/02 §9.10。
+                            text: Some(text::strip_emoji(&sentence)),
                             session_id: Some(self.session_id.clone()),
                         })),
                     )
@@ -637,7 +651,7 @@ mod tests {
             })
             .collect();
         assert!(texts.iter().any(
-            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿。"))
+            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿"))
         ));
         assert!(texts
             .iter()
@@ -863,7 +877,7 @@ mod tests {
             })
             .collect();
         assert!(texts.iter().any(
-            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿。"))
+            |m| matches!(m, ServerMessage::Stt(t) if t.text.as_deref() == Some("你好，我是小鸿"))
         ));
         assert!(texts
             .iter()
@@ -874,6 +888,136 @@ mod tests {
         assert!(!texts
             .iter()
             .any(|m| matches!(m, ServerMessage::Tts(t) if t.state == TtsState::SentenceEnd)));
+    }
+
+    /// 会话级两侧夹具：指定 ASR 文本与 LLM 分片。
+    fn session_with_text(asr_text: &str, llm_chunks: serde_json::Value) -> VoiceSession {
+        let bundle = ProviderBundle {
+            codec: Box::new(PcmLeCodec),
+            vad: Box::new(EnergyVad::from_entry(&fixture_entry(
+                "VAD",
+                serde_json::json!({"silence_frames": 3}),
+            ))),
+            asr: Box::new(FixtureAsr::from_entry(&fixture_entry(
+                "ASR",
+                serde_json::json!({"text": asr_text}),
+            ))),
+            llm: Box::new(FixtureLlm::from_entry(&fixture_entry(
+                "LLM",
+                serde_json::json!({"chunks": llm_chunks}),
+            ))),
+            tts: Box::new(FixtureTts::from_entry(&fixture_entry(
+                "TTS",
+                serde_json::json!({"frames_per_sentence": 1, "frame_size": 8}),
+            ))),
+        };
+        VoiceSession::new(
+            bundle,
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            Duration::ZERO,
+        )
+    }
+
+    /// 契约 §9.9：stt.text 剥除首尾 emoji 与标点（上游 textUtils.py:31-83）。
+    #[tokio::test]
+    async fn stt_text_strips_leading_emoji_and_trailing_punctuation() {
+        let mut session = session_with_text("🙂你好，我是小鸿。", serde_json::json!(["好的。"]));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn("🙂你好，我是小鸿。".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let stt = sink
+            .outputs
+            .iter()
+            .find_map(|o| match &o.payload {
+                OutputPayload::Text(ServerMessage::Stt(t)) => Some(t.text.clone()),
+                _ => None,
+            })
+            .expect("必须下发 stt");
+        assert_eq!(stt.as_deref(), Some("你好，我是小鸿"));
+    }
+
+    /// 契约 §9.9：speaker JSON 只下发 content，且 content 仍做首尾清洗。
+    #[tokio::test]
+    async fn speaker_json_content_is_the_only_displayed_text() {
+        let raw = r#"{"speaker":"小明","content":"你好，我是小鸿。"}"#;
+        let mut session = session_with_text(raw, serde_json::json!(["好的。"]));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn(raw.into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let stt = sink
+            .outputs
+            .iter()
+            .find_map(|o| match &o.payload {
+                OutputPayload::Text(ServerMessage::Stt(t)) => Some(t.text.clone()),
+                _ => None,
+            })
+            .expect("必须下发 stt");
+        assert_eq!(stt.as_deref(), Some("你好，我是小鸿"));
+        assert!(
+            !stt.unwrap().contains("speaker"),
+            "speaker JSON 不得原样上屏"
+        );
+    }
+
+    /// 契约 §9.9：清洗后为空（纯标点/空白/emoji）→ 不下发空 stt，也不触发 LLM/TTS。
+    /// 注意上游标点集合不含 `？`，`。！？` 清洗后为 `？`（非空）——见 `text` 模块单测。
+    #[tokio::test]
+    async fn punctuation_only_asr_skips_turn_without_stt_or_tts() {
+        for raw in ["。！，", "\"  \"", "🙂"] {
+            let mut session = session_with_text(raw, serde_json::json!(["不应出现。"]));
+            let token = AbortToken::new();
+            session.on_listen_start(token.generation());
+            let mut sink = CollectSink::default();
+            session
+                .run_turn(raw.into(), &token, &mut sink)
+                .await
+                .unwrap();
+            assert!(sink.outputs.is_empty(), "raw={raw:?} 不得产生任何下行");
+            assert_eq!(session.state, SessionState::Listening, "空轮次不得推进状态");
+        }
+    }
+
+    /// 契约 §9.10：sentence_start.text 删除全部 emoji 与换行（上游 check_emoji），
+    /// 但 TTS 合成仍使用原句。
+    #[tokio::test]
+    async fn sentence_start_text_strips_all_emoji() {
+        let mut session = session_with_text(
+            "讲个笑话。",
+            serde_json::json!(["第一句🙂\n", "第二句😭。"]),
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn("讲个笑话。".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let sentence_texts: Vec<Option<&str>> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Text(ServerMessage::Tts(t))
+                    if t.state == TtsState::SentenceStart =>
+                {
+                    Some(t.text.as_deref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sentence_texts, vec![Some("第一句"), Some("第二句。")]);
     }
 
     struct CountingAsr {

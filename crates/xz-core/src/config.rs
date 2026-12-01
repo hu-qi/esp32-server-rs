@@ -59,6 +59,108 @@ pub struct ServerConfig {
     pub mqtt_gateway: Option<String>,
     #[serde(default)]
     pub mqtt_signature_key: Option<String>,
+    /// 可选下发的固件升级信息；缺省时 OTA 响应不带 `firmware` 键。
+    #[serde(default)]
+    pub firmware: Option<FirmwareConfig>,
+    /// 可选的原生 TLS 监听（WSS）。缺省关闭，保持明文监听行为不变。
+    #[serde(default)]
+    pub tls: TlsConfig,
+}
+
+/// OTA 下发的固件条目（`server.firmware`）。
+///
+/// 字段与设备端解析约束一一对应（小鸿 `ota.c:568-602`）：`size` 必须为正整数、
+/// `sha256` 必须恰 64 位十六进制，否则设备**整包解析失败**。校验逻辑在
+/// `xz_protocol::ota::Firmware::validate`（protocol 层持有协议规则，`xz-core` 不得反向依赖），
+/// 此处只承载配置模型。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct FirmwareConfig {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// 原生 TLS（WSS）监听配置。
+///
+/// 小鸿按 URL 判据走两条通路（`docs/knowledge/03` §5.1）：
+/// - 命中判据（第一代 `/xiaozhi/` 等、SE `atomvoice`）→ **TLS 1.2 + 纯 RSA**：
+///   其链接的 SDK mbedtls 3.1.0 把 ECDHE-RSA 套件 `#undef` 掉了
+///   （`BUILD.gn:229-231`、`tls_mbed.h:24-60`），只剩 `TLS_RSA_WITH_*`；
+/// - 未命中（自有域名等）→ **TLS 1.3**，仅 `TLS_CHACHA20_POLY1305_SHA256`。
+///
+/// rustls 不实现静态 RSA 套件，因此只能走 OpenSSL。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TlsConfig {
+    /// 是否启用 TLS 监听。缺省 `false`：保持与上游一致的明文监听。
+    #[serde(default)]
+    pub enabled: bool,
+    /// PEM 证书链路径（**必须包含中间证书**，设备只内嵌 3 根根 CA 且严格校验主机名）。
+    #[serde(default)]
+    pub cert: Option<String>,
+    /// PEM 私钥路径。
+    #[serde(default)]
+    pub key: Option<String>,
+    /// 最低 TLS 协议版本，缺省 `1.2`（不要只开 1.3）。
+    #[serde(default = "default_tls_min_version")]
+    pub min_version: String,
+    /// 覆盖 OpenSSL cipher list；缺省使用内置的「静态 RSA + 常规套件」清单。
+    #[serde(default)]
+    pub cipher_list: Option<String>,
+}
+
+fn default_tls_min_version() -> String {
+    "1.2".into()
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cert: None,
+            key: None,
+            min_version: default_tls_min_version(),
+            cipher_list: None,
+        }
+    }
+}
+
+/// TLS 配置的静态校验错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TlsConfigError {
+    #[error("server.tls.enabled=true 时必须配置 server.tls.cert")]
+    MissingCert,
+    #[error("server.tls.enabled=true 时必须配置 server.tls.key")]
+    MissingKey,
+    #[error("server.tls.min_version 只支持 \"1.2\" 或 \"1.3\"，实际为 {0}")]
+    UnsupportedMinVersion(String),
+}
+
+impl TlsConfig {
+    /// 启用状态下必须给出证书与私钥路径，且协议下限只接受 1.2 / 1.3。
+    ///
+    /// 缺省（未启用）时一律视为合法——不因未启用的配置阻断服务启动。
+    pub fn validate(&self) -> Result<(), TlsConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.cert.as_deref().unwrap_or_default().trim().is_empty() {
+            return Err(TlsConfigError::MissingCert);
+        }
+        if self.key.as_deref().unwrap_or_default().trim().is_empty() {
+            return Err(TlsConfigError::MissingKey);
+        }
+        if self.min_version != "1.2" && self.min_version != "1.3" {
+            return Err(TlsConfigError::UnsupportedMinVersion(
+                self.min_version.clone(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_ip() -> String {
@@ -248,6 +350,72 @@ TTS:
         assert_eq!(tts.extra.get("voice").unwrap(), "zh-CN-XiaoxiaoNeural");
         assert_eq!(cfg.xiaozhi.audio_params.sample_rate, 16000);
         assert_eq!(cfg.xiaozhi.audio_params.frame_duration, 40);
+    }
+
+    /// 契约 F2：`server.firmware` 为可选增项，缺省不出现；配置后逐字段可读。
+    #[test]
+    fn firmware_config_is_optional_and_parsed_when_present() {
+        let cfg: Config = serde_yaml_test::from_str(SAMPLE);
+        assert!(cfg.server.firmware.is_none(), "未配置时不得产生空固件条目");
+
+        const WITH_FW: &str = r#"
+server:
+  firmware:
+    version: "3.0.2"
+    url: https://api.example.com/firmware/3.0.2_ota.bin
+    size: 1048576
+    sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+"#;
+        let cfg: Config = serde_yaml_test::from_str(WITH_FW);
+        let fw = cfg.server.firmware.expect("应解析出 firmware 配置");
+        assert_eq!(fw.version, "3.0.2");
+        assert_eq!(fw.url, "https://api.example.com/firmware/3.0.2_ota.bin");
+        assert_eq!(fw.size, Some(1_048_576));
+        assert_eq!(fw.sha256.as_deref().map(str::len), Some(64));
+    }
+
+    /// 契约 F3：TLS 监听缺省关闭，不改变既有明文监听行为。
+    #[test]
+    fn tls_is_disabled_by_default() {
+        let cfg: Config = serde_yaml_test::from_str(SAMPLE);
+        assert!(!cfg.server.tls.enabled);
+        assert_eq!(cfg.server.tls.min_version, "1.2");
+        assert!(cfg.server.tls.cert.is_none());
+        assert_eq!(cfg.server.tls.validate(), Ok(()), "未启用时不阻断启动");
+    }
+
+    /// 契约 F3：启用 TLS 必须同时给出 cert/key，且协议下限只能是 1.2/1.3。
+    #[test]
+    fn tls_enabled_requires_cert_and_key() {
+        let mut tls = TlsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(tls.validate(), Err(TlsConfigError::MissingCert));
+        tls.cert = Some("/etc/xz/fullchain.pem".into());
+        assert_eq!(tls.validate(), Err(TlsConfigError::MissingKey));
+        tls.key = Some("/etc/xz/privkey.pem".into());
+        assert_eq!(tls.validate(), Ok(()));
+
+        tls.min_version = "1.0".into();
+        assert_eq!(
+            tls.validate(),
+            Err(TlsConfigError::UnsupportedMinVersion("1.0".into())),
+            "只允许 1.2 / 1.3"
+        );
+    }
+
+    /// 契约 F1：仓库自带的 `config/config.yaml` 必须能被当前模型解析，
+    /// 防止示例配置与配置模型漂移（新增字段后忘记同步示例即在此失败）。
+    #[test]
+    fn repository_sample_config_parses() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config.yaml");
+        let raw = std::fs::read_to_string(path).expect("config/config.yaml 必须存在");
+        let cfg: Config = serde_yaml::from_str(&raw).expect("config/config.yaml 必须可解析");
+        assert!(!cfg.server.tls.enabled, "示例配置缺省不启用 TLS");
+        assert_eq!(cfg.server.tls.min_version, "1.2", "示例必须是 TLS1.2 下限");
+        assert!(cfg.server.firmware.is_none(), "示例配置缺省不下发固件");
+        assert_eq!(cfg.server.port, 8000);
     }
 }
 
