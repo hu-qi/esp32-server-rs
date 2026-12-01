@@ -305,8 +305,15 @@ DTO 根字段：`server_time{timestamp,timeZone,timezone_offset}`、`activation{
 - [ ] 6. `features.mcp=true` 时，hello 之后必须发 `mcp initialize(id=1)` 和 `mcp tools/list(id=2)`；未声明 mcp 不得发送任何 mcp 报文。
 - [ ] 7. `listen.state` 必须支持 `start`（重置音频状态）、`stop`（触发 ASR 收尾）、`detect`（有 text 则走文本对话）；`mode` 至少正确识别 `manual` 并据此禁用打断/全量缓存。
 - [ ] 8. `abort` 不需要读取 `reason`；行为是清队列 + 下发 `tts stop`。
-- [ ] 9. 下行 `stt` 必须在 `tts start` 之前；`stt.text` 去除首尾标点与 emoji，含 speaker JSON 时只取 `content`。
-- [ ] 10. `tts` 四种 state：`start`、`sentence_start`（带 text，且必须先去 emoji）、`stop`；`sentence_end` 不得由服务端发送（与参考实现保持一致或明确标注偏差）。
+- [x] 9. 下行 `stt` 必须在 `tts start` 之前；`stt.text` 去除首尾标点与 emoji，含 speaker JSON 时只取 `content`。
+  - 口径（上游 `core/utils/textUtils.py:31-83`、`core/handle/sendAudioHandle.py:318-347`）：先按 `trim` 后 `{…}` 形状解析 speaker JSON，仅当 `content` 为字符串时取用（否则回退原文）；再剥除**首尾**空白、白名单标点、emoji，正文内部不动。
+  - 标点白名单（不得擅自扩大）：`，,。.！!“”"：:-－、[]【】`；`？`/`；`/`…`/`「」` 不在其中，故 `。！？` 清洗结果为 `？`。
+  - emoji 码点区间：`1F600-1F64F / 1F300-1F5FF / 1F680-1F6FF / 1F900-1F9FF / 1FA70-1FAFF / 2600-26FF / 2700-27BF`。
+  - 清洗后为空（纯标点/空白/emoji）→ **不下发 `stt`，整轮跳过**并 `debug!`（相对上游“发空串”的显式偏差，避免设备上屏空白与空轮次）。
+  - 测试：`xz_server::text::tests::*`、`xz_server::session::tests::stt_text_strips_leading_emoji_and_trailing_punctuation`、`xz_server::session::tests::speaker_json_content_is_the_only_displayed_text`、`xz_server::session::tests::punctuation_only_asr_skips_turn_without_stt_or_tts`。
+- [x] 10. `tts` 四种 state：`start`、`sentence_start`（带 text，且必须先去 emoji）、`stop`；`sentence_end` 不得由服务端发送（与参考实现保持一致或明确标注偏差）。
+  - 口径结论：`sentence_start.text` 删除**全部** emoji 与 `\n`（等价上游 `textUtils.check_emoji`，见 `sendAudioHandle.py::send_tts_message`），不额外剥除标点；TTS 合成仍使用原句，仅下行展示字段被清洗。
+  - `sentence_end` 继续不下发（与上游一致）。测试：`xz_server::session::tests::sentence_start_text_strips_all_emoji`、`xz_server::text::tests::strip_emoji_removes_all_emoji_and_newlines`。
 - [ ] 11. `llm` 情绪报文每轮最多一次，字段为 `type/text/emotion/session_id`，`text` 为 emoji（默认 `🙂`），`emotion` 为英文名（默认 `happy`）。
 - [ ] 12. IoT：接受 `descriptors`（name/description/properties/methods）与 `states`（name/state），状态值类型必须校验；下行命令为 `{"type":"iot","commands":[{"name","method","parameters"?}]}`。
 - [ ] 13. MCP：`payload` 为 JSON-RPC 2.0；`initialize` 声明 `protocolVersion=2024-11-05`；tools/call 的 id 从 3 起自增；`tools/list` 分页复用 id=2 并带 `cursor`；`error` 必须能拒绝在途调用。
