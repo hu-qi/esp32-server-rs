@@ -7,10 +7,11 @@
 //! 本模块只做纯状态编排：不碰 socket、不碰 axum 类型，因此可以单测。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex};
 use tracing::{debug, info, warn};
 use xz_protocol::iot::{IotCommand, IotDescriptor, IotDownlink, IotUplink};
 use xz_protocol::json::{Features, ServerMessage};
@@ -475,6 +476,63 @@ impl WsSession {
     }
 }
 
+/// 一条连接上两个任务共享的同一份工具表。
+///
+/// 同一条 WS 连接里有两个任务需要访问工具表：
+/// - socket 循环（`ws.rs`）收设备上行 `iot`/`mcp`、把回执唤醒在途调用；
+/// - 会话 actor（`session.rs`）每轮 LLM 请求前取 `ToolSpec`、执行 `ToolCall`。
+///
+/// 句柄只是 [`WsSession`] 的 `Arc<Mutex<_>>` 包装，**生命周期仍与单条连接绑定**：
+/// 连接创建时构造、连接结束时 `close()` 并丢弃，不跨连接共享（Issue #5 边界）。
+/// 锁内不做任何 `await`（登记/唤醒都是同步操作），因此不会把设备等待串行化。
+#[derive(Debug, Clone)]
+pub struct SharedToolTable {
+    inner: Arc<Mutex<WsSession>>,
+}
+
+impl SharedToolTable {
+    pub fn new(session: WsSession) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(session)),
+        }
+    }
+
+    pub async fn set_features(&self, features: Features) {
+        self.inner.lock().await.features = features;
+    }
+
+    pub async fn set_session_id(&self, session_id: impl Into<String>) {
+        self.inner.lock().await.session_id = Some(session_id.into());
+    }
+
+    /// server hello 之后重置 `tools/call` 的起始 id（契约 H4：从 3 起自增）。
+    pub async fn reset_tool_call_ids(&self) {
+        self.inner.lock().await.next_call_id = MCP_TOOLS_CALL_ID_BASE;
+    }
+
+    /// 供 `Llm::stream(..., tools)` 使用的工具描述（契约 H6）。
+    pub async fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.inner.lock().await.tool_specs()
+    }
+
+    pub async fn handle_iot_uplink(&self, uplink: &IotUplink) {
+        self.inner.lock().await.handle_iot_uplink(uplink);
+    }
+
+    pub async fn handle_mcp_message(&self, payload: &Value) -> Vec<ServerMessage> {
+        self.inner.lock().await.handle_mcp_message(payload)
+    }
+
+    pub async fn execute_tool_call(&self, call: &ToolCall) -> ToolExecution {
+        self.inner.lock().await.execute_tool_call(call)
+    }
+
+    /// 连接断开：在途调用一律以「连接已关闭」结束，不静默成功也不永久挂起。
+    pub async fn close(&self) {
+        self.inner.lock().await.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,5 +831,57 @@ mod tests {
         assert_eq!(sanitize_tool_name("get weather"), "get_weather");
         assert_eq!(sanitize_tool_name("9 lives!"), "tool_9_lives_");
         assert_eq!(sanitize_tool_name(""), "tool");
+    }
+
+    /// 共享句柄是同一份工具表：会话层取 `tool_specs()` 与接入层执行调用看到同一状态。
+    #[tokio::test]
+    async fn shared_tool_table_exposes_same_table_to_both_tasks() {
+        let tools = SharedToolTable::new(session_with_two_capabilities());
+        assert_eq!(tools.tool_specs().await.len(), 2);
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "speaker_set_volume".into(),
+            arguments: serde_json::json!({"volume": 60}),
+        };
+        assert_eq!(tools.execute_tool_call(&call).await.outbound.len(), 1);
+
+        // 设备回执经另一个（接入层）句柄写入，会话层句柄能看到同一份状态。
+        let states: IotUplink = serde_json::from_value(serde_json::json!({
+            "states": [{"name": "speaker", "state": {"volume": 60}}]
+        }))
+        .unwrap();
+        let access = tools.clone();
+        tokio::spawn(async move { access.handle_iot_uplink(&states).await })
+            .await
+            .unwrap();
+        assert_eq!(
+            tools.inner.lock().await.device_states["speaker"]["volume"],
+            60
+        );
+    }
+
+    /// 连接断开时 `close()` 必须让在途调用以失败结束（不静默成功、不永久挂起）。
+    #[tokio::test]
+    async fn shared_tool_table_close_fails_pending_calls() {
+        let tools = SharedToolTable::new(WsSession::new("dev"));
+        let (tx, rx) = oneshot::channel();
+        tools.inner.lock().await.pending.insert(3, tx);
+        let resolve = tokio::spawn(async move {
+            // 超时远大于断言窗口：只有 close() 才能让它立刻返回。
+            PendingToolCall { rx }
+                .resolve(Duration::from_secs(30))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tools.close().await;
+        let result = resolve.await.unwrap();
+        assert_eq!(result["success"], false);
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("connection closed"),
+            "连接关闭必须可诊断: {result}"
+        );
     }
 }
