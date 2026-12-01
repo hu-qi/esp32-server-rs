@@ -196,9 +196,9 @@ cargo fmt --all -- --check
 | crate | 测试数 | 说明 |
 |---|---|---|
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
-| `xz-protocol` | 42 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头、iot 上下行与 mcp JSON-RPC 构造 |
-| `xz-provider` | 60（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS、Message 工具回填序列化、SSE tool_call 解码 |
-| `xz-server` | 74（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、设备工具表与工具执行、TLS1.2 静态 RSA / TLS1.3 CHACHA20 握手 |
+| `xz-protocol` | 32 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头 |
+| `xz-provider` | 51（1 ignored） | provider 注册表、codec、fixture、selected_module 选择、silero VAD（tract-onnx）/ sherpa-onnx ASR / openai-compat LLM / edge TTS |
+| `xz-server` | 62（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、TLS1.2 静态 RSA / TLS1.3 CHACHA20 握手 |
 
 维护者改动任一契约条目时的步骤：
 
