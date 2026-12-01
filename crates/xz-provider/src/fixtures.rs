@@ -50,7 +50,7 @@ impl EnergyVad {
 }
 
 impl Vad for EnergyVad {
-    fn push(&mut self, pcm: &[i16]) -> (bool, bool) {
+    fn push(&mut self, pcm: &[i16]) -> Result<(bool, bool)> {
         let rms = if pcm.is_empty() {
             0.0
         } else {
@@ -68,7 +68,11 @@ impl Vad for EnergyVad {
         if end {
             self.reset();
         }
-        (speech, end)
+        Ok((speech, end))
+    }
+
+    fn sample_rate(&self) -> u32 {
+        16000
     }
 
     fn reset(&mut self) {
@@ -212,12 +216,12 @@ mod tests {
     #[test]
     fn energy_vad_marks_end_after_silence_run() {
         let mut vad = EnergyVad::from_entry(&entry(json!({"silence_frames": 2})));
-        assert_eq!(vad.push(&[0i16; 8]), (false, false));
-        assert_eq!(vad.push(&[1000i16; 8]), (true, false));
-        assert_eq!(vad.push(&[0i16; 8]), (false, false));
-        assert_eq!(vad.push(&[0i16; 8]), (false, true));
+        assert_eq!(vad.push(&[0i16; 8]).unwrap(), (false, false));
+        assert_eq!(vad.push(&[1000i16; 8]).unwrap(), (true, false));
+        assert_eq!(vad.push(&[0i16; 8]).unwrap(), (false, false));
+        assert_eq!(vad.push(&[0i16; 8]).unwrap(), (false, true));
         // 结束后已 reset，再静音不再触发
-        assert_eq!(vad.push(&[0i16; 8]), (false, false));
+        assert_eq!(vad.push(&[0i16; 8]).unwrap(), (false, false));
     }
 
     #[tokio::test]

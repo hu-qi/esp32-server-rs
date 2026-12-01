@@ -41,9 +41,9 @@ xiaozhi:
 
 close_connection_no_voice_time: 120
 
-# 本里程碑的语音链路用 fixture provider 跑通端到端（VAD/ASR/LLM/TTS 均为测试替身）。
-# 真实 sherpa-onnx / FunASR / edge-tts 由后续 Provider Issue 提供，届时把 type 换掉即可；
-# 未配置 selected_module 时服务端会在 hello 阶段明确报错并断开，不会静默降级。
+# 默认用 fixture provider（无需模型/密钥即可跑通端到端）；真实 provider 配置节
+# 也列在下方，切换时把 selected_module 对应项改成该配置名即可（如 VAD: SileroVAD）。
+# 指向不存在的名字时服务启动即失败（报错会列出可用配置名），不会静默回退默认值。
 selected_module:
   VAD: FixtureVAD
   ASR: FixtureASR
@@ -57,34 +57,47 @@ VAD:
     type: fixture
     threshold: 0.01
     silence_frames: 3
+  SileroVAD:
+    type: silero
+    # silero-vad 的 ONNX 模型（纯 Rust tract-onnx 推理），需预先放到该路径。
+    # 必须用固定 16k、无 If 控制流的导出：上游 src/silero_vad/data/silero_vad_16k_op15.onnx；
+    # 通用 silero_vad.onnx 含 If 分支，tract-onnx 无法建计划。
+    model: models/silero_vad_16k_op15.onnx
+    threshold: 0.5
+    sample_rate: 16000
 
 ASR:
   FixtureASR:
     type: fixture
     text: 你好，我是小鸿。
     sample_rate: 16000
+  SherpaOnnx:
+    type: sherpa_onnx_local
+    # 模型目录（至少含一个 .onnx 与 tokens.txt）；sherpa-onnx 引擎可执行文件按部署环境配置
+    model_dir: models/sense-voice
+    # engine: /usr/local/bin/sherpa-onnx-offline
+    # engine_args: ["--tokens=<模型目录>/tokens.txt", "--sense-voice-model=<模型目录>/model.onnx", "{wav}"]
+    sample_rate: 16000
 
 LLM:
   FixtureLLM:
     type: fixture
     chunks: ["你好，", "我是小智。"]
-
-# 可切换为真实 OpenAI 兼容 LLM：
-#  LLM: OpenAICompat
-#  OpenAICompat:
-#    type: openai_compat
-#    base_url: https://api.openai.com/v1
-#    api_key: ""
-#    model: gpt-4o-mini
+  OpenAICompat:
+    type: openai_compat
+    base_url: https://api.openai.com/v1
+    api_key: ""
+    model: gpt-4o-mini
 
 TTS:
   FixtureTTS:
     type: fixture
     frames_per_sentence: 2
     frame_size: 8
-
-# 可切换为 edge-tts（当前为占位实现，见 Provider Issue）：
-#  TTS: EdgeTTS
-#  EdgeTTS:
-#    type: edge
-#    voice: zh-CN-XiaoxiaoNeural
+  EdgeTTS:
+    type: edge
+    voice: zh-CN-XiaoxiaoNeural
+    # edge 的 TrustedClientToken 不在源码内置，必须由部署方注入：
+    # 配置键 trusted_client_token，或环境变量 XZ_EDGE_TTS_TRUSTED_CLIENT_TOKEN。
+    # 两者都缺失时启动期报错并给出键名/env 名（示例留空，不提交真实值）。
+    trusted_client_token: ""

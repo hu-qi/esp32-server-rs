@@ -10,9 +10,7 @@ use xz_core::{Error, Result};
 
 use crate::codec::{AudioCodec, PcmLeCodec};
 use crate::fixtures::{EnergyVad, FixtureAsr, FixtureLlm, FixtureTts};
-use crate::llm::openai_compat::OpenAiCompat;
 use crate::registry::Registry;
-use crate::tts::edge::EdgeTts;
 use crate::{Asr, Llm, Tts, Vad};
 
 pub struct ProviderBundle {
@@ -48,7 +46,8 @@ fn vad_registry() -> Registry<Box<dyn Vad>> {
     let mut reg = Registry::new();
     reg.register("fixture", |e: &ProviderEntry| {
         Ok(Box::new(EnergyVad::from_entry(e)) as Box<dyn Vad>)
-    });
+    })
+    .register("silero", crate::vad::silero::build);
     reg
 }
 
@@ -56,7 +55,10 @@ fn asr_registry() -> Registry<Box<dyn Asr>> {
     let mut reg = Registry::new();
     reg.register("fixture", |e: &ProviderEntry| {
         Ok(Box::new(FixtureAsr::from_entry(e)) as Box<dyn Asr>)
-    });
+    })
+    .register("sherpa_onnx_local", crate::asr::sherpa_onnx::build)
+    .register("sherpa_onnx", crate::asr::sherpa_onnx::build)
+    .register("sherpa-onnx", crate::asr::sherpa_onnx::build);
     reg
 }
 
@@ -64,34 +66,11 @@ fn llm_registry() -> Registry<Box<dyn Llm>> {
     let mut reg = Registry::new();
     reg.register("fixture", |e: &ProviderEntry| {
         Ok(Box::new(FixtureLlm::from_entry(e)) as Box<dyn Llm>)
-    });
-    reg.register("openai_compat", |e: &ProviderEntry| {
-        let base_url = e
-            .extra
-            .get("base_url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::Config("openai_compat 缺少 base_url".into()))?
-            .to_string();
-        let api_key = e
-            .extra
-            .get("api_key")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let model = e
-            .extra
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("gpt-4o-mini")
-            .to_string();
-        let client = reqwest::Client::new();
-        Ok(Box::new(OpenAiCompat {
-            base_url,
-            api_key,
-            model,
-            client,
-        }) as Box<dyn Llm>)
-    });
+    })
+    .register("openai_compat", crate::llm::openai_compat::build)
+    .register("openai", crate::llm::openai_compat::build)
+    // ollama 走 OpenAI 兼容端点（`/v1/chat/completions`），与上游 `ollama.py` 同构。
+    .register("ollama", crate::llm::openai_compat::build_ollama);
     reg
 }
 
@@ -99,16 +78,8 @@ fn tts_registry() -> Registry<Box<dyn Tts>> {
     let mut reg = Registry::new();
     reg.register("fixture", |e: &ProviderEntry| {
         Ok(Box::new(FixtureTts::from_entry(e)) as Box<dyn Tts>)
-    });
-    reg.register("edge", |e: &ProviderEntry| {
-        let voice = e
-            .extra
-            .get("voice")
-            .and_then(|v| v.as_str())
-            .unwrap_or("zh-CN-XiaoxiaoNeural")
-            .to_string();
-        Ok(Box::new(EdgeTts { voice }) as Box<dyn Tts>)
-    });
+    })
+    .register("edge", crate::tts::edge::build);
     reg
 }
 
