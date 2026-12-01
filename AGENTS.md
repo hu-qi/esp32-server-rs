@@ -13,7 +13,7 @@
 - **WS 接入**：路径 `/xiaozhi/v1/`；缺 `device-id` 请求头时回文案后断开，不得 500。
 - **server hello 必须回显设备上报的 `audio_params`**，不得强制替换成服务端默认（小鸿是 16k/40ms，ESP32 是 24k/60ms）。
 - **文本消息类型**：`hello|abort|listen|iot|mcp|server|ping`；`listen.state ∈ start|stop|detect`，`mode ∈ auto|manual|realtime`（缺省 auto）。
-- **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop）、`llm`（body.text 为 emoji）。
+- **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop；**服务端只下发 start/sentence_start/stop，不下发 sentence_end**，见 `docs/knowledge/02` §9.10）、`llm`（body.text 为 emoji）。
 - **二进制音频帧**：版本由 OTA 响应的 `websocket.version` 下发（1=裸 opus 无头；2=16B 头，`u16 version|u16 type|u32 reserved|u32 timestamp|u32 payload_size`；3=4B 头，`u8 type|u8 reserved|u16 payload_size`），设备按该值收发。**不得**按数据包首字节猜版本——v1 无头，猜不出。详见 `xz-protocol/src/binary.rs` 与设备端 `protocols/protocol.h`。
 - **OTA `firmware` 强校验**：下发 `firmware` 时 `size` 必须为正整数、`sha256` 必须恰 64 位十六进制，否则设备**整包解析失败**（连 `websocket` 都拿不到）；非法时整段省略，绝不下发。
 - **WS 消息尺寸上限（按设备能力分层）**：入站文本（分片聚合后）未声明 `mcp` 的设备（含小鸿）≤2048B，声明 `mcp` 的 ESP32 ≤8192B（覆盖固件 `tools/list` 的 8000B 上限）；入站二进制单帧 ≤4096B、出站 ≤8192B；超限回**带原因的 Close(1009)**并记 `kind/len/limit` 日志，不得静默断连、不得下发超限 payload。

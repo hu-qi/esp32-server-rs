@@ -2202,6 +2202,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
  "thiserror",
  "tokio",
  "tracing",
@@ -2212,8 +2213,10 @@ dependencies = [
 name = "xz-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
+ "futures-util",
  "openssl",
  "serde",
  "serde_json",
@@ -2222,6 +2225,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-openssl",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",

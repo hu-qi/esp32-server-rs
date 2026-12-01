@@ -201,9 +201,7 @@ xiaozhi:
 "#,
         )
         .unwrap();
-        AppState {
-            config: std::sync::Arc::new(config),
-        }
+        AppState::new(config)
     }
 
     /// 契约 A7：OTA handler 在未配置 MQTT 网关时，响应 JSON 不含 `mqtt` 键。
@@ -294,9 +292,7 @@ xiaozhi:
         .unwrap();
         let mut config = config;
         config.server.firmware = Some(fw);
-        AppState {
-            config: std::sync::Arc::new(config),
-        }
+        AppState::new(config)
     }
 
     fn valid_fw_cfg() -> FirmwareConfig {

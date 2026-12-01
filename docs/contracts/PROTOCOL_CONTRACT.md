@@ -121,6 +121,22 @@
 
 ---
 
+## G. 语音会话链路（VAD → ASR → LLM → TTS）
+
+状态机与会话编排实现于 `xz-server/src/session.rs`（对应上游 `core/connection.py`）。
+provider 能力边界在 `xz-provider`，协议编解码复用 `xz-protocol`。
+
+| ID | 契约 | 冻结内容 | 测试函数 |
+|---|---|---|---|
+| G1 | **状态机** | `Idle → Listening → Thinking → Speaking → Idle`；`listen start` 进 Listening，VAD 句尾进 Thinking，首个下行音频进 Speaking，`tts stop` 后回 Idle | `xz_server::session::tests::state_machine_follows_idle_listening_thinking_speaking` |
+| G2 | **abort 语义** | `abort` 从任意状态立即回 Idle；先清空旧代次已排队的下行，再自增代次使在途输出失效，随后用新代次补发一条 `tts stop`（`docs/knowledge/02 §9.8`；上游 `abortHandle.py:9-19`）。旧代次的所有下行（文本与二进制）都被丢弃 | `xz_server::session::tests::abort_forces_idle_from_any_state`、`xz_server::session::tests::abort_prevents_further_binary_downlink`、`xz_server::session::tests::abort_mid_turn_stops_before_audio`、`xz_server::session::tests::abort_emits_tts_stop_with_current_generation` |
+| G3 | **上行帧解析** | 用 OTA 协商的 `websocket.version` 调 `AudioFrame::parse`，不得按首字节嗅探；仅 `type=audio(0)` 进入 VAD/ASR；非 Listening 且不在 stop 收尾窗口内的帧丢弃时必须打 `debug!` 说明原因 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`（v2 用例）、`xz_server::session::tests::inflight_frames_within_stop_window_are_fed_to_asr` |
+| G4 | **下行音频帧** | 按协商版本编码：v1 裸 opus / v2 `encode_v2`（16B 头、单调 timestamp）/ v3 `encode_v3`；集成用例逐帧断言 v2 头合法，时间戳按 hello 的 `frame_duration` 递增 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames`、`xz_server::session::tests::downlink_timestamps_follow_device_frame_duration`、`xz_server::session::tests::downlink_encodes_negotiated_version` |
+| G5 | **下行文本顺序** | 先 `stt{text}`，再 `tts start`，每句 `tts sentence_start` → 音频帧；**服务端不下发 `tts sentence_end`**（`docs/knowledge/02 §6、§9.10`）；整轮结束后立即发 `tts stop`，不做下行延迟 | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
+| G6 | **provider 选择** | `selected_module.{VAD,ASR,LLM,TTS}` 缺失或配置名不存在时返回 `Error::Config` 并指明层与名称，不静默降级；选中 `type: fixture` 时启动告警，提示其不可用于真机 | `xz_provider::factory::tests::missing_selected_module_reports_layer_and_name`、`xz_provider::factory::tests::unknown_provider_name_reports_missing_config_section`、`xz_provider::factory::tests::builds_all_fixture_providers` |
+| G7 | **WAV/Opus 最小链路** | 1 个 16kHz/16bit/单声道 WAV 样本可驱动「帧进 → VAD 切句 → ASR 文本 → LLM 分片 → TTS 音频帧」；当前 VAD/ASR/TTS 为 fixture，真实实现另立 Provider Issue | `xz_server::session::tests::wav_sample_drives_full_chain_with_v2_downlink_frames` |
+| G8 | **listen stop 收尾** | `Listening` 态收到 `listen stop` 必须立即 `asr.finish()` 并驱动一轮 LLM/TTS（不依赖服务端 VAD 句尾）；随后保留 ≥200ms 上行收尾窗口，窗口内继续喂 VAD/ASR 接纳在途帧，到期回 Idle（`docs/knowledge/02 §9.7`、`03 §8.1/§9.3`；设备依据 `agent_task.c:878-901`） | `xz_server::session::tests::listen_stop_finalizes_asr_and_drives_turn_without_vad_end`、`xz_server::session::tests::inflight_frames_within_stop_window_are_fed_to_asr`、`xz_server::session::tests::default_stop_window_is_at_least_200ms` |
+
 ## 验证方式（CI 门禁）
 
 ```bash
@@ -131,6 +147,29 @@ cargo fmt --all -- --check
 
 本文件所有条目均须能追溯到上表测试函数；新增契约时同步新增测试并在 PR 描述附 `cargo test` 摘要。
 
+### e2e 黑盒回归（Issue #7）
+
+端到端用例不替代上表单测，只增加「真实进程 + 真实端口」的护栏；容器为 `tests/e2e/protocol_smoke.sh`
+（bash/curl 编排 + `crates/xz-server/tests/e2e_ws.rs` 的 WS 断言），CI 由独立 `e2e` job 执行
+`bash tests/e2e/protocol_smoke.sh --with-negative`（正常套件全绿 + 失败演示必须非 0 退出，且失败点须落在
+对错误期望值 `99` 的 T1/T1b 断言上）。正常套件的期望版本来自配置 `xiaozhi.websocket_protocol_version`，
+诊断值只存在于 `--negative` 子进程；配置覆盖用「临时文件 + `mv`」而非 `sed -i`，GNU/BSD sed 均可运行。
+
+| 用例 | 覆盖契约 | 说明 |
+|---|---|---|
+| T1 / T1b | A1、A4、A5、A6、A7、A8 | 小鸿全头 OTA（GET/POST）响应断言 |
+| T2 | 记录型 | 缺 `Device-Id` 实测，只记录 |
+| T3 | 记录型 | 缺 `Activation-Version` 实测，只记录（A2 头解析仍由单测覆盖） |
+| T4 | B2 | 缺 `device-id` 回固定文案后关闭 |
+| T5 | C1、C2、C4 | 小鸿 hello → server hello / 回显 / UUIDv4 |
+| T6 | C2 | ESP32 24k/60 回显 |
+| T7 | C3 | 缺省回落配置 |
+| T8 | D2、G2 | `listen/start` 无下行；`abort` 清队列后只补发一条 `tts stop`，连接保持 |
+| T9 | 记录型 | 未注册随机 `device-id` 实测握手 |
+| T10 | 空闲超时 | `close_connection_no_voice_time=2` 下收到 `Close` |
+
+> e2e 是**模拟报文**，不是设备验证；设备兼容结论见 `docs/qa/device-matrix.md`。
+
 ---
 
 ## 附录 A 测试索引
@@ -139,8 +178,8 @@ cargo fmt --all -- --check
 |---|---|---|
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
 | `xz-protocol` | 32 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头 |
-| `xz-provider` | 2 | provider 注册表（与协议契约无关，保留） |
-| `xz-server` | 33 | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、TLS1.2 静态 RSA / TLS1.3 CHACHA20 握手 |
+| `xz-provider` | 9 | provider 注册表、codec、fixture、selected_module 选择 |
+| `xz-server` | 49（另 e2e 7） | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、语音会话状态机/音频链路/listen stop 收尾/abort、TLS1.2 静态 RSA / TLS1.3 CHACHA20 握手 |
 
 维护者改动任一契约条目时的步骤：
 

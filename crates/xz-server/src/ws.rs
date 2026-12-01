@@ -19,9 +19,15 @@ use std::time::{Duration, Instant};
 use axum::extract::ws::{CloseCode, CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tracing::{debug, info, warn};
+use xz_protocol::binary::ProtocolVersion;
 use xz_protocol::json::{ClientMessage, Features, Listen, ListenState, ServerMessage};
 
+use crate::session::{
+    spawn_session, AbortToken, OutputPayload, SessionCommand, SessionOutput, STOP_UPLINK_WINDOW,
+};
 use crate::AppState;
 
 /// 缺 `device-id` 请求头时回给设备的文本。**逐字对齐上游** `core/websocket_server.py:99-102`：
@@ -196,6 +202,9 @@ pub fn downlink_allowed(msg: &ServerMessage, features: &Features) -> bool {
 ///
 /// 设备侧 VAD 段结束后才发 `listen/stop`，而最后一帧音频可能还在上行队列里
 /// （`agent_task.c:878-901`）。因此「收到 stop」≠「音频通道可以立刻关」。
+///
+/// 实际的上行收尾窗口由语音会话 actor 强制执行（`session::STOP_UPLINK_WINDOW`）；
+/// 这里保留计算，供接入层观测日志与单测使用。
 #[derive(Debug, Clone, Default)]
 pub struct TailWindow {
     last_audio: Option<Instant>,
@@ -282,155 +291,252 @@ pub async fn handle_ws(
 async fn session(mut socket: WebSocket, device_id: String, state: AppState, connected_at: Instant) {
     info!(device_id = %device_id, "device connected");
     let idle = Duration::from_secs(state.config.close_connection_no_voice_time);
-    // 空闲计时与上游 `timeout(idle, recv())` 等价：每收到一条消息就重新计时。
-    let mut idle_deadline = tokio::time::Instant::now() + idle;
 
     // 设备能力只看 hello 声明；未收到 hello 前一律「不支持任何可选能力」。
     let mut features = Features::default();
+    // 上行收尾窗口由 session actor（`STOP_UPLINK_WINDOW`）强制执行；这里只记录末帧
+    // 时刻，便于在接入层日志里对照迟到帧。
     let mut tail = TailWindow::new();
-    // `listen/stop` 之后仍要收尾的截止时刻（仅在尾窗开启时存在）。
-    let mut tail_deadline: Option<tokio::time::Instant> = None;
+
+    let abort = AbortToken::new();
+    let mut command_tx: Option<mpsc::Sender<SessionCommand>> = None;
+    let mut output_rx: Option<mpsc::Receiver<SessionOutput>> = None;
+    let mut session_id: Option<String> = None;
 
     loop {
-        let wake_at = match tail_deadline {
-            Some(t) => t.min(idle_deadline),
-            None => idle_deadline,
-        };
-
-        let msg = tokio::select! {
-            incoming = socket.recv() => match incoming {
-                None => return,
-                Some(Err(e)) => {
-                    warn!(device_id = %device_id, error = %e, "读取失败");
-                    return;
-                }
-                Some(Ok(m)) => Some(m),
-            },
-            _ = tokio::time::sleep_until(wake_at) => {
-                // 先处理尾窗到期，再判断空闲超时（两者可能同时到期）。
-                if tail_deadline.is_some_and(|t| tokio::time::Instant::now() >= t) {
-                    // 尾窗到期：此处是 #3 音频流水线真正结束音频通道的位置。
-                    tail_deadline = None;
-                    info!(
-                        device_id = %device_id,
-                        tail_window_ms = TAIL_WINDOW.as_millis(),
-                        "尾窗到期，音频通道收尾完成"
-                    );
-                }
-                if tokio::time::Instant::now() >= idle_deadline {
-                    info!(device_id = %device_id, "空闲超时，断开连接");
-                    let _ = socket.send(Message::Close(None)).await;
-                    return;
-                }
-                None
+        let out_fut = async {
+            match output_rx.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
             }
         };
 
-        let Some(msg) = msg else {
-            continue;
-        };
-        // 有实际数据往来，空闲计时重新开始。
-        idle_deadline = tokio::time::Instant::now() + idle;
-
-        match msg {
-            Message::Text(text) => {
-                debug!(device_id = %device_id, len = text.len(), "收到文本帧");
-                if let Err(v) = check_inbound_text(text.len(), &features) {
-                    warn!(
-                        device_id = %device_id,
-                        kind = v.kind.label(),
-                        len = v.len,
-                        limit = v.limit,
-                        "入站消息超限，回带原因的 Close"
-                    );
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: CLOSE_CODE_MESSAGE_TOO_BIG,
-                            reason: Utf8Bytes::from(v.close_reason()),
-                        })))
-                        .await;
-                    return;
-                }
-
-                let parsed: ClientMessage = match serde_json::from_str(&text) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warn!(device_id = %device_id, error = %e, raw = %text, "无法解析的文本帧");
-                        continue;
-                    }
-                };
-
-                if let ClientMessage::Hello(h) = &parsed {
-                    features = h.features.clone();
-                    let elapsed = connected_at.elapsed();
-                    info!(
-                        device_id = %device_id,
-                        hello_handshake_ms = elapsed.as_millis(),
-                        text_delta = features.supports_text_delta(),
-                        text_sentence = features.supports_text_sentence(),
-                        mcp = features.supports_mcp(),
-                        aec = features.supports_aec(),
-                        "收到设备 hello，按设备声明判定能力"
-                    );
-                    if elapsed > HELLO_DEADLINE {
-                        warn!(
-                            device_id = %device_id,
-                            hello_handshake_ms = elapsed.as_millis(),
-                            deadline_ms = HELLO_DEADLINE.as_millis(),
-                            "server hello 超出设备 10s 时限，设备可能已判定连接失败"
-                        );
-                    }
-                }
-
-                if let ClientMessage::Listen(Listen {
-                    state: ListenState::Stop,
-                    ..
-                }) = &parsed
-                {
-                    let now = Instant::now();
-                    let (grace, deadline) = tail.on_listen_stop(now);
-                    tail_deadline = deadline.map(tokio::time::Instant::from_std);
-                    info!(
-                        device_id = %device_id,
-                        tail_window_ms = grace.as_millis(),
-                        "收到 listen/stop；在途音频仍有宽限，音频通道延后关闭"
-                    );
-                }
-
-                if let Some(reply) = handle_client_message(&parsed, &state).await {
-                    if !send_downlink(&mut socket, &device_id, reply, &features).await {
+        tokio::select! {
+            recv = timeout(idle, socket.recv()) => {
+                let msg = match recv {
+                    Err(_) => {
+                        info!(device_id = %device_id, "空闲超时，断开连接");
+                        let _ = socket.send(Message::Close(None)).await;
                         return;
                     }
+                    Ok(None) => return,
+                    Ok(Some(Err(e))) => {
+                        warn!(device_id = %device_id, error = %e, "读取失败");
+                        return;
+                    }
+                    Ok(Some(Ok(m))) => m,
+                };
+
+                match msg {
+                    Message::Text(text) => {
+                        debug!(device_id = %device_id, len = text.len(), "收到文本帧");
+                        if let Err(v) = check_inbound_text(text.len(), &features) {
+                            warn!(
+                                device_id = %device_id,
+                                kind = v.kind.label(),
+                                len = v.len,
+                                limit = v.limit,
+                                "入站消息超限，回带原因的 Close"
+                            );
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CLOSE_CODE_MESSAGE_TOO_BIG,
+                                    reason: Utf8Bytes::from(v.close_reason()),
+                                })))
+                                .await;
+                            return;
+                        }
+
+                        let parsed: ClientMessage = match serde_json::from_str(&text) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!(device_id = %device_id, error = %e, raw = %text, "无法解析的文本帧");
+                                continue;
+                            }
+                        };
+
+                        if let ClientMessage::Hello(h) = &parsed {
+                            features = h.features.clone();
+                            let elapsed = connected_at.elapsed();
+                            info!(
+                                device_id = %device_id,
+                                hello_handshake_ms = elapsed.as_millis(),
+                                text_delta = features.supports_text_delta(),
+                                text_sentence = features.supports_text_sentence(),
+                                mcp = features.supports_mcp(),
+                                aec = features.supports_aec(),
+                                "收到设备 hello，按设备声明判定能力"
+                            );
+                            if elapsed > HELLO_DEADLINE {
+                                warn!(
+                                    device_id = %device_id,
+                                    hello_handshake_ms = elapsed.as_millis(),
+                                    deadline_ms = HELLO_DEADLINE.as_millis(),
+                                    "server hello 超出设备 10s 时限，设备可能已判定连接失败"
+                                );
+                            }
+                        }
+
+                        if let ClientMessage::Listen(Listen { state: listen_state, .. }) = &parsed {
+                            let cmd = match listen_state {
+                                ListenState::Start => Some(SessionCommand::ListenStart),
+                                ListenState::Stop => Some(SessionCommand::ListenStop),
+                                _ => None,
+                            };
+                            if let (Some(cmd), Some(tx)) = (cmd, command_tx.as_ref()) {
+                                let _ = tx.send(cmd).await;
+                            }
+                            if matches!(listen_state, ListenState::Stop) {
+                                let (grace, _) = tail.on_listen_stop(Instant::now());
+                                info!(
+                                    device_id = %device_id,
+                                    tail_window_ms = grace.as_millis(),
+                                    "收到 listen/stop；在途音频由会话尾窗继续接收"
+                                );
+                            }
+                            continue;
+                        }
+
+                        if matches!(parsed, ClientMessage::Abort(_)) {
+                            // abort：先清空旧代次已排队的下行，再自增代次使在途输出失效，
+                            // 最后通知 actor。actor 会用新代次补发一条 `tts stop`
+                            // （docs/knowledge/02 §9.8），因此必须在自增前完成清队列，
+                            // 否则会把这唯一的收尾帧一并丢掉。
+                            if let Some(rx) = output_rx.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
+                            abort.abort();
+                            if let Some(tx) = &command_tx {
+                                let _ = tx.send(SessionCommand::Abort).await;
+                            }
+                            continue;
+                        }
+
+                        let reply = handle_client_message(&parsed, &state).await;
+                        let Some(reply) = reply else { continue };
+
+                        if let ServerMessage::Hello(hello) = &reply {
+                            if command_tx.is_none() {
+                                let params = hello
+                                    .audio_params
+                                    .clone()
+                                    .unwrap_or_else(|| state.config.xiaozhi.audio_params.clone());
+                                let version = match ProtocolVersion::from_wire(
+                                    state.config.xiaozhi.websocket_protocol_version,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        warn!(device_id = %device_id, error = %e, "配置的帧版本非法，断开连接");
+                                        let _ = socket.send(Message::Close(None)).await;
+                                        return;
+                                    }
+                                };
+                                let providers = match xz_provider::build_session_providers(&state.config) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        warn!(device_id = %device_id, error = %e, "provider 构建失败（检查 selected_module），断开连接");
+                                        let _ = socket.send(Message::Close(None)).await;
+                                        return;
+                                    }
+                                };
+                                let (tx, rx) = spawn_session(
+                                    providers,
+                                    params,
+                                    version,
+                                    hello.session_id.clone(),
+                                    STOP_UPLINK_WINDOW,
+                                    abort.clone(),
+                                );
+                                command_tx = Some(tx);
+                                output_rx = Some(rx);
+                                session_id = Some(hello.session_id.clone());
+                            }
+                        }
+
+                        if let Some(sid) = &session_id {
+                            debug!(device_id = %device_id, session_id = %sid, "会话已建立");
+                        }
+                        if !send_downlink(&mut socket, &device_id, reply, &features).await {
+                            return;
+                        }
+                    }
+                    Message::Binary(buf) => {
+                        debug!(device_id = %device_id, len = buf.len(), "收到音频帧");
+                        if let Err(v) = check_inbound_binary(buf.len()) {
+                            warn!(
+                                device_id = %device_id,
+                                kind = v.kind.label(),
+                                len = v.len,
+                                limit = v.limit,
+                                "入站音频帧超限，回带原因的 Close"
+                            );
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: CLOSE_CODE_MESSAGE_TOO_BIG,
+                                    reason: Utf8Bytes::from(v.close_reason()),
+                                })))
+                                .await;
+                            return;
+                        }
+                        tail.on_audio_frame(Instant::now());
+                        if let Some(tx) = &command_tx {
+                            if tx.send(SessionCommand::Audio(buf.to_vec())).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            debug!(device_id = %device_id, len = buf.len(), "hello 前的音频帧，忽略");
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Binary(buf) => {
-                debug!(device_id = %device_id, len = buf.len(), "收到音频帧");
-                if let Err(v) = check_inbound_binary(buf.len()) {
-                    warn!(
-                        device_id = %device_id,
-                        kind = v.kind.label(),
-                        len = v.len,
-                        limit = v.limit,
-                        "入站音频帧超限，回带原因的 Close"
-                    );
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: CLOSE_CODE_MESSAGE_TOO_BIG,
-                            reason: Utf8Bytes::from(v.close_reason()),
-                        })))
-                        .await;
-                    return;
+            out = out_fut => {
+                let Some(out) = out else { continue };
+                if abort.is_aborted(out.generation) {
+                    continue;
                 }
-                // 尾窗从「末个二进制帧」重新计时：stop 可能晚于末帧到达。
-                tail.on_audio_frame(Instant::now());
-                if tail_deadline.is_some() {
-                    // stop 已到但还有在途音频进来：延长宽限，避免提前结束通道。
-                    tail_deadline =
-                        Some(tokio::time::Instant::from_std(Instant::now() + TAIL_WINDOW));
+                match out.payload {
+                    OutputPayload::Text(message) => {
+                        if !downlink_allowed(&message, &features) {
+                            warn!(
+                                device_id = %device_id,
+                                "设备未声明对应能力，已拒绝该下行消息（不下发 mcp）"
+                            );
+                            continue;
+                        }
+                        let text = serde_json::to_string(&message).unwrap_or_default();
+                        if let Err(v) = check_outbound(text.len()) {
+                            warn!(
+                                device_id = %device_id,
+                                kind = v.kind.label(),
+                                len = v.len,
+                                limit = v.limit,
+                                "出站消息超限，拒绝发送（设备无法解析大 payload）"
+                            );
+                            continue;
+                        }
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    OutputPayload::Audio(frame) => {
+                        if let Err(v) = check_outbound(frame.len()) {
+                            warn!(
+                                device_id = %device_id,
+                                kind = v.kind.label(),
+                                len = v.len,
+                                limit = v.limit,
+                                "出站音频帧超限，拒绝发送"
+                            );
+                            continue;
+                        }
+                        if socket.send(Message::Binary(frame.into())).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
     info!(device_id = %device_id, "device disconnected");
@@ -532,12 +638,10 @@ fn uuid_like() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn cfg() -> Arc<xz_core::config::Config> {
-        std::sync::Arc::new(
-            serde_yaml::from_str::<xz_core::config::Config>(
-                r#"
+    fn cfg() -> xz_core::config::Config {
+        serde_yaml::from_str::<xz_core::config::Config>(
+            r#"
 server:
   ip: 127.0.0.1
   port: 8000
@@ -553,9 +657,8 @@ xiaozhi:
     frame_duration: 40
 close_connection_no_voice_time: 120
 "#,
-            )
-            .unwrap(),
         )
+        .unwrap()
     }
 
     /// 小鸿 hello 的真实报文（知识文档 §3.2）：仅 `text_delta`/`text_sentence`。
@@ -563,7 +666,7 @@ close_connection_no_voice_time: 120
 
     #[tokio::test]
     async fn hello_echoes_device_audio_params() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let ClientMessage::Hello(hello) = serde_json::from_str(XIAOHONG_HELLO).unwrap() else {
             panic!("小鸿 hello 样本必须可解析");
         };
@@ -583,7 +686,7 @@ close_connection_no_voice_time: 120
     /// 契约 C2：设备上报与服务端默认不同的参数时必须回显设备值（24k/60ms ESP32 用例）。
     #[tokio::test]
     async fn hello_echoes_esp32_24k_params_not_server_default() {
-        let state = AppState { config: cfg() }; // 服务端配置是 16000/40
+        let state = AppState::new(cfg()); // 服务端配置是 16000/40
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -608,7 +711,7 @@ close_connection_no_voice_time: 120
 
     #[tokio::test]
     async fn listen_start_is_silent() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let msg = ClientMessage::Listen(Listen {
             state: xz_protocol::json::ListenState::Start,
             mode: Default::default(),
@@ -665,7 +768,7 @@ close_connection_no_voice_time: 120
     /// 契约 C4：server hello 必须带非空 session_id、transport=websocket，且 type=hello。
     #[tokio::test]
     async fn server_hello_contains_session_id_and_transport() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -685,7 +788,7 @@ close_connection_no_voice_time: 120
     /// 而不是数连字符（`4` 版本位与 `[89ab]` 变体位都要卡住）。
     #[tokio::test]
     async fn session_id_matches_rfc4122_v4_regex() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -728,7 +831,7 @@ close_connection_no_voice_time: 120
     /// 契约 C6：设备未上报 audio_params 时才回落到服务端配置（上报了就必须回显）。
     #[tokio::test]
     async fn hello_without_audio_params_falls_back_to_config() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -750,7 +853,7 @@ close_connection_no_voice_time: 120
     /// 回包必须携带设备参数且应答路径是「即时」的（远小于设备 10s 时限）。
     #[tokio::test]
     async fn real_xiaohong_hello_is_answered_immediately() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let ClientMessage::Hello(hello) = serde_json::from_str(XIAOHONG_HELLO).unwrap() else {
             panic!("小鸿 hello 样本必须可解析");
         };
@@ -782,7 +885,7 @@ close_connection_no_voice_time: 120
     /// （否则设备连 hello 都解析不了）。
     #[tokio::test]
     async fn server_hello_fits_device_aggregate_limit() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),

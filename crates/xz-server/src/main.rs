@@ -6,7 +6,6 @@
 //! 不启用时监听行为与改动前完全一致。
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use tracing::{info, warn};
 use xz_core::config::Config;
@@ -24,6 +23,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "config.yaml".into());
     let raw = std::fs::read_to_string(&cfg_path)?;
     let config: Config = serde_yaml::from_str(&raw)?;
+
+    // 启动即校验 selected_module：缺失或未知 provider 时明确报错退出，而不是等设备连上才失败。
+    xz_provider::build_session_providers(&config)?;
 
     let port = config.server.port;
     let http_port = config.server.http_port;
@@ -43,9 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("WS 端口未启用 TLS（明文）；小鸿 ws_tls 通路拒绝明文，生产环境需启用或走反向代理");
     }
 
-    let state = AppState {
-        config: Arc::new(config),
-    };
+    let state = AppState::new(config);
 
     // 路由在 lib 中集中定义（测试复用同一套路由），这里只负责监听。
     // WS 与 http 分端口，与上游一致（ws_server 用 server.port，SimpleHttpServer 用 http_port）
