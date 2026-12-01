@@ -7,10 +7,11 @@
 //! 本模块只做纯状态编排：不碰 socket、不碰 axum 类型，因此可以单测。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex};
 use tracing::{debug, info, warn};
 use xz_protocol::iot::{IotCommand, IotDescriptor, IotDownlink, IotUplink};
 use xz_protocol::json::{Features, ServerMessage};
@@ -98,6 +99,20 @@ impl DeviceToolTable {
         }
         let mut added = 0;
         for (method, m) in &descriptor.methods {
+            // 幂等：同一连接内设备可能重复上报同一份描述，命中相同设备+方法的路由
+            // 就不再追加 `_2`/`_3` 副本（否则 LLM 会看到重复工具）。
+            let route = ToolRoute::Iot {
+                device: descriptor.name.clone(),
+                method: method.clone(),
+            };
+            if self.routes.values().any(|existing| existing == &route) {
+                debug!(
+                    device = %descriptor.name,
+                    method = %method,
+                    "设备重复上报同一 IoT 能力，跳过重复注册"
+                );
+                continue;
+            }
             let base = sanitize_tool_name(&format!("{}_{}", descriptor.name, method));
             let name = self.unique_name(base);
             let description = if !m.description.is_empty() {
@@ -107,13 +122,7 @@ impl DeviceToolTable {
             } else {
                 format!("{} 的 {}", descriptor.name, method)
             };
-            self.routes.insert(
-                name.clone(),
-                ToolRoute::Iot {
-                    device: descriptor.name.clone(),
-                    method: method.clone(),
-                },
-            );
+            self.routes.insert(name.clone(), route);
             self.specs.push(ToolSpec {
                 name,
                 description,
@@ -125,19 +134,24 @@ impl DeviceToolTable {
     }
 
     /// 注册一个 mcp 工具。同名冲突时新工具改用后缀名，避免覆盖已有路由。
-    pub fn register_mcp(&mut self, tool: &McpToolDecl) {
+    ///
+    /// 幂等：同一原始工具名重复上报（`tools/list` 重放/翻页重复）直接跳过，返回 `false`。
+    pub fn register_mcp(&mut self, tool: &McpToolDecl) -> bool {
+        let route = ToolRoute::Mcp {
+            name: tool.name.clone(),
+        };
+        if self.routes.values().any(|existing| existing == &route) {
+            debug!(tool = %tool.name, "设备重复上报同一 mcp 工具，跳过重复注册");
+            return false;
+        }
         let name = self.unique_name(sanitize_tool_name(&tool.name));
-        self.routes.insert(
-            name.clone(),
-            ToolRoute::Mcp {
-                name: tool.name.clone(),
-            },
-        );
+        self.routes.insert(name.clone(), route);
         self.specs.push(ToolSpec {
             name,
             description: tool.description.clone(),
             parameters: tool.input_schema.clone(),
         });
+        true
     }
 
     pub fn route(&self, name: &str) -> Option<&ToolRoute> {
@@ -237,6 +251,43 @@ pub fn tool_error(error: impl AsRef<str>) -> Value {
     serde_json::json!({"success": false, "error": error.as_ref()})
 }
 
+/// 在途 iot 命令的等待者。
+///
+/// `iot` 下行协议没有关联 id，只能按设备名匹配；但「该设备任意状态」不等于「本次命令的回执」。
+/// 因此登记时记录本次命令的期望状态：参数键 + 期望值（无参数命令退化为 descriptor 声明的
+/// 属性键），只有设备上报的状态帧覆盖这些键且值一致时才唤醒（契约 H7：不得静默成功）。
+#[derive(Debug)]
+pub struct PendingIotWaiter {
+    /// 期望出现在 states 帧里的属性键。
+    expected_keys: Vec<String>,
+    /// 参数键 → 命令下发的值（类型按数值宽容比较）。
+    expected_values: BTreeMap<String, Value>,
+    tx: oneshot::Sender<Result<Value, String>>,
+}
+
+impl PendingIotWaiter {
+    /// 该状态帧是否能作为本次命令的回执。
+    fn covered_by(&self, accepted: &BTreeMap<String, Value>) -> bool {
+        self.expected_keys.iter().all(|key| {
+            let Some(actual) = accepted.get(key) else {
+                return false;
+            };
+            match self.expected_values.get(key) {
+                Some(expected) => values_match(expected, actual),
+                None => true,
+            }
+        })
+    }
+}
+
+/// 数值按 `as_f64` 比较：设备可能把 `80` 上报成 `80.0`，语义相同。
+fn values_match(expected: &Value, actual: &Value) -> bool {
+    match (expected, actual) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        _ => expected == actual,
+    }
+}
+
 /// WS 会话状态。生命周期与单条连接绑定。
 #[derive(Debug)]
 pub struct WsSession {
@@ -251,8 +302,9 @@ pub struct WsSession {
     pub device_states: BTreeMap<String, BTreeMap<String, Value>>,
     /// mcp `tools/call` 在途调用：JSON-RPC id → 等待者。
     pub pending: BTreeMap<u64, oneshot::Sender<Result<Value, String>>>,
-    /// iot 命令在途等待：设备名 → 等待者（iot 下行协议没有关联 id，只能按设备名匹配）。
-    pub pending_iot: BTreeMap<String, Vec<oneshot::Sender<Result<Value, String>>>>,
+    /// iot 命令在途等待：设备名 → 等待者（iot 下行协议没有关联 id，只能按设备名匹配，
+    /// 每次唤醒前再按命令参数校验状态帧是否相关）。
+    pub pending_iot: BTreeMap<String, Vec<PendingIotWaiter>>,
     /// 下一个 mcp `tools/call` 的 id，从 3 起自增。
     pub next_call_id: u64,
 }
@@ -340,10 +392,26 @@ impl WsSession {
             }
             self.device_states
                 .insert(state.name.clone(), accepted.clone());
+            // 只有覆盖本次命令参数（键 + 值）的状态帧才算回执；无关状态继续等待，
+            // 否则会把「设备上报旧状态」误当成命令成功（契约 H7）。
             if let Some(waiters) = self.pending_iot.remove(&state.name) {
-                let payload = serde_json::json!({"name": state.name, "state": accepted});
-                for tx in waiters {
-                    let _ = tx.send(Ok(payload.clone()));
+                let payload = serde_json::json!({"name": &state.name, "state": accepted});
+                let mut still_waiting = Vec::new();
+                for waiter in waiters {
+                    if waiter.covered_by(&accepted) {
+                        let _ = waiter.tx.send(Ok(payload.clone()));
+                    } else {
+                        debug!(
+                            device_id = %self.device_id,
+                            device = %state.name,
+                            expected = ?waiter.expected_keys,
+                            "状态帧未覆盖本次命令参数，继续等待回执"
+                        );
+                        still_waiting.push(waiter);
+                    }
+                }
+                if !still_waiting.is_empty() {
+                    self.pending_iot.insert(state.name.clone(), still_waiting);
                 }
             }
         }
@@ -440,8 +508,29 @@ impl WsSession {
                         parameters,
                     }],
                 });
+                // 期望回执：参数键 + 下发值；无参数命令退化为 descriptor 声明的属性键。
+                let (expected_keys, expected_values) = match &call.arguments {
+                    Value::Object(map) if !map.is_empty() => (
+                        map.keys().cloned().collect(),
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    ),
+                    _ => (
+                        self.descriptors
+                            .get(&device)
+                            .map(|d| d.derived_properties().into_keys().collect())
+                            .unwrap_or_default(),
+                        BTreeMap::new(),
+                    ),
+                };
                 let (tx, rx) = oneshot::channel();
-                self.pending_iot.entry(device).or_default().push(tx);
+                self.pending_iot
+                    .entry(device)
+                    .or_default()
+                    .push(PendingIotWaiter {
+                        expected_keys,
+                        expected_values,
+                        tx,
+                    });
                 ToolExecution {
                     outbound: vec![downlink],
                     outcome: ToolOutcome::Waiting(PendingToolCall { rx }),
@@ -468,10 +557,67 @@ impl WsSession {
             let _ = tx.send(Err("connection closed".into()));
         }
         for (_, waiters) in std::mem::take(&mut self.pending_iot) {
-            for tx in waiters {
-                let _ = tx.send(Err("connection closed".into()));
+            for waiter in waiters {
+                let _ = waiter.tx.send(Err("connection closed".into()));
             }
         }
+    }
+}
+
+/// 一条连接上两个任务共享的同一份工具表。
+///
+/// 同一条 WS 连接里有两个任务需要访问工具表：
+/// - socket 循环（`ws.rs`）收设备上行 `iot`/`mcp`、把回执唤醒在途调用；
+/// - 会话 actor（`session.rs`）每轮 LLM 请求前取 `ToolSpec`、执行 `ToolCall`。
+///
+/// 句柄只是 [`WsSession`] 的 `Arc<Mutex<_>>` 包装，**生命周期仍与单条连接绑定**：
+/// 连接创建时构造、连接结束时 `close()` 并丢弃，不跨连接共享（Issue #5 边界）。
+/// 锁内不做任何 `await`（登记/唤醒都是同步操作），因此不会把设备等待串行化。
+#[derive(Debug, Clone)]
+pub struct SharedToolTable {
+    inner: Arc<Mutex<WsSession>>,
+}
+
+impl SharedToolTable {
+    pub fn new(session: WsSession) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(session)),
+        }
+    }
+
+    pub async fn set_features(&self, features: Features) {
+        self.inner.lock().await.features = features;
+    }
+
+    pub async fn set_session_id(&self, session_id: impl Into<String>) {
+        self.inner.lock().await.session_id = Some(session_id.into());
+    }
+
+    /// server hello 之后重置 `tools/call` 的起始 id（契约 H4：从 3 起自增）。
+    pub async fn reset_tool_call_ids(&self) {
+        self.inner.lock().await.next_call_id = MCP_TOOLS_CALL_ID_BASE;
+    }
+
+    /// 供 `Llm::stream(..., tools)` 使用的工具描述（契约 H6）。
+    pub async fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.inner.lock().await.tool_specs()
+    }
+
+    pub async fn handle_iot_uplink(&self, uplink: &IotUplink) {
+        self.inner.lock().await.handle_iot_uplink(uplink);
+    }
+
+    pub async fn handle_mcp_message(&self, payload: &Value) -> Vec<ServerMessage> {
+        self.inner.lock().await.handle_mcp_message(payload)
+    }
+
+    pub async fn execute_tool_call(&self, call: &ToolCall) -> ToolExecution {
+        self.inner.lock().await.execute_tool_call(call)
+    }
+
+    /// 连接断开：在途调用一律以「连接已关闭」结束，不静默成功也不永久挂起。
+    pub async fn close(&self) {
+        self.inner.lock().await.close();
     }
 }
 
@@ -654,6 +800,130 @@ mod tests {
         assert!(result["error"].as_str().unwrap().contains("timeout"));
     }
 
+    /// 契约 H7：与本次命令无关的状态帧不得当成回执；只有覆盖参数键+值的状态才唤醒。
+    #[tokio::test]
+    async fn unrelated_state_does_not_resolve_iot_call() {
+        let mut session = session_with_two_capabilities();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "speaker_set_volume".into(),
+            arguments: serde_json::json!({"volume": 80}),
+        };
+        let ToolOutcome::Waiting(pending) = session.execute_tool_call(&call).outcome else {
+            panic!("应等待设备回执");
+        };
+
+        // 同一属性但值不是本次命令下发值：仍应记录状态，但不得唤醒在途调用。
+        let stale: IotUplink = serde_json::from_value(serde_json::json!({
+            "states": [{"name": "speaker", "state": {"volume": 30}}]
+        }))
+        .unwrap();
+        session.handle_iot_uplink(&stale);
+        assert_eq!(
+            session.device_states["speaker"]["volume"], 30,
+            "状态仍需记录"
+        );
+        assert_eq!(
+            session.pending_iot.get("speaker").map(Vec::len),
+            Some(1),
+            "无关状态不得唤醒在途调用"
+        );
+
+        // 覆盖参数值与键的状态才算回执。
+        let ack: IotUplink = serde_json::from_value(serde_json::json!({
+            "states": [{"name": "speaker", "state": {"volume": 80}}]
+        }))
+        .unwrap();
+        session.handle_iot_uplink(&ack);
+        let result = pending.resolve(Duration::from_millis(50)).await;
+        assert_eq!(result["success"], true);
+        assert_eq!(result["result"]["state"]["volume"], 80);
+        assert!(!session.pending_iot.contains_key("speaker"));
+    }
+
+    /// 状态帧只覆盖部分参数键时不得唤醒（缺键按未回执处理）。
+    #[tokio::test]
+    async fn state_missing_argument_key_does_not_resolve_iot_call() {
+        let mut session = session_with_two_capabilities();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "speaker_set_volume".into(),
+            arguments: serde_json::json!({"volume": 80, "muted": true}),
+        };
+        let ToolOutcome::Waiting(pending) = session.execute_tool_call(&call).outcome else {
+            panic!("应等待设备回执");
+        };
+        // muted 未在 descriptor 声明，会被状态校验丢弃 → 帧只覆盖 volume，不足以判定回执。
+        let partial: IotUplink = serde_json::from_value(serde_json::json!({
+            "states": [{"name": "speaker", "state": {"volume": 80}}]
+        }))
+        .unwrap();
+        session.handle_iot_uplink(&partial);
+        assert_eq!(
+            session.pending_iot.get("speaker").map(Vec::len),
+            Some(1),
+            "参数键未被状态帧覆盖时必须继续等待"
+        );
+        let result = pending.resolve(Duration::from_millis(20)).await;
+        assert_eq!(result["success"], false, "未覆盖参数不得静默成功");
+    }
+
+    /// 无参数命令按 descriptor 声明的属性键判定回执（退化为键覆盖，不做值约束）。
+    #[tokio::test]
+    async fn no_argument_iot_command_resolves_on_declared_properties() {
+        let mut session = session_with_two_capabilities();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "lamp_set_power".into(),
+            arguments: serde_json::json!({}),
+        };
+        let exec = session.execute_tool_call(&call);
+        let json = serde_json::to_value(&exec.outbound[0]).unwrap();
+        assert!(
+            json["commands"][0].get("parameters").is_none(),
+            "无参数不得带 parameters"
+        );
+        let ToolOutcome::Waiting(pending) = exec.outcome else {
+            panic!("应等待设备回执");
+        };
+        let ack: IotUplink = serde_json::from_value(serde_json::json!({
+            "states": [{"name": "lamp", "state": {"on": true}}]
+        }))
+        .unwrap();
+        session.handle_iot_uplink(&ack);
+        let result = pending.resolve(Duration::from_millis(50)).await;
+        assert_eq!(result["success"], true);
+        assert_eq!(result["result"]["state"]["on"], true);
+    }
+
+    /// 幂等：同一连接内重复上报同一 descriptor 不得产生 `_2`/`_3` 重复工具。
+    #[test]
+    fn re_registering_same_iot_descriptor_is_idempotent() {
+        let mut session = session_with_two_capabilities();
+        session.handle_iot_uplink(&descriptors());
+        session.handle_iot_uplink(&descriptors());
+        let names: Vec<String> = session
+            .tool_specs()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names, vec!["speaker_set_volume", "lamp_set_power"]);
+    }
+
+    /// 幂等：同一 mcp `tools/list` 重放/翻页重复不得累积重复工具。
+    #[test]
+    fn re_registering_same_mcp_tools_is_idempotent() {
+        let mut session = WsSession::new("dev");
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"tools": [{"name": "get_weather", "description": "查询天气"}]}
+        });
+        session.handle_mcp_message(&payload);
+        session.handle_mcp_message(&payload);
+        assert_eq!(session.tool_specs().len(), 1);
+        assert_eq!(session.tool_specs()[0].name, "get_weather");
+    }
+
     /// 状态类型与描述不符时 warn + 跳过，不写入状态。
     #[test]
     fn mismatched_state_type_is_skipped() {
@@ -773,5 +1043,57 @@ mod tests {
         assert_eq!(sanitize_tool_name("get weather"), "get_weather");
         assert_eq!(sanitize_tool_name("9 lives!"), "tool_9_lives_");
         assert_eq!(sanitize_tool_name(""), "tool");
+    }
+
+    /// 共享句柄是同一份工具表：会话层取 `tool_specs()` 与接入层执行调用看到同一状态。
+    #[tokio::test]
+    async fn shared_tool_table_exposes_same_table_to_both_tasks() {
+        let tools = SharedToolTable::new(session_with_two_capabilities());
+        assert_eq!(tools.tool_specs().await.len(), 2);
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "speaker_set_volume".into(),
+            arguments: serde_json::json!({"volume": 60}),
+        };
+        assert_eq!(tools.execute_tool_call(&call).await.outbound.len(), 1);
+
+        // 设备回执经另一个（接入层）句柄写入，会话层句柄能看到同一份状态。
+        let states: IotUplink = serde_json::from_value(serde_json::json!({
+            "states": [{"name": "speaker", "state": {"volume": 60}}]
+        }))
+        .unwrap();
+        let access = tools.clone();
+        tokio::spawn(async move { access.handle_iot_uplink(&states).await })
+            .await
+            .unwrap();
+        assert_eq!(
+            tools.inner.lock().await.device_states["speaker"]["volume"],
+            60
+        );
+    }
+
+    /// 连接断开时 `close()` 必须让在途调用以失败结束（不静默成功、不永久挂起）。
+    #[tokio::test]
+    async fn shared_tool_table_close_fails_pending_calls() {
+        let tools = SharedToolTable::new(WsSession::new("dev"));
+        let (tx, rx) = oneshot::channel();
+        tools.inner.lock().await.pending.insert(3, tx);
+        let resolve = tokio::spawn(async move {
+            // 超时远大于断言窗口：只有 close() 才能让它立刻返回。
+            PendingToolCall { rx }
+                .resolve(Duration::from_secs(30))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tools.close().await;
+        let result = resolve.await.unwrap();
+        assert_eq!(result["success"], false);
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("connection closed"),
+            "连接关闭必须可诊断: {result}"
+        );
     }
 }
