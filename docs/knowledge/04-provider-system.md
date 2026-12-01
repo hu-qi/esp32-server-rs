@@ -23,9 +23,11 @@ ASR:
 | `build_llm(&Config)` | `LLM` | `selected_module.llm` |
 | `build_tts(&Config)` | `TTS` | `selected_module.tts` |
 
-`build_all(&Config)` 一次构建四类，`xz-server/src/main.rs` 用它做启动期校验：
-任一失败打印错误并以退出码 2 退出。**没有** `Ok(None)` 静默回退路径
-（`Registry::build` 的宽松语义仅保留给尚未实现的 Memory/Intent 等可选能力）。
+`build_all(&Config)` 一次构建四类（`xz-provider` 内的出厂注册表），供测试与需要
+`Providers` 整体句柄的调用方使用。**启动路径**走 `build_session_providers(&Config)`
+（`xz-server/src/main.rs` → `factory.rs`，每个连接构建独立会话 provider）：任一类失败
+都打印错误并以退出码 2 退出，错误文本同样带可用配置名 / 已注册类型。**没有** `Ok(None)`
+静默回退路径（`Registry::build` 的宽松语义仅保留给尚未实现的 Memory/Intent 等可选能力）。
 
 ## 错误语义
 

@@ -28,13 +28,17 @@ fn build<T>(
     layer: &str,
 ) -> Result<T> {
     if selected.is_empty() {
+        // 验收要求「报错含可用列表」：启动路径走本函数（main.rs → build_session_providers），
+        // 而不是 lib.rs 的 build_required，所以这里必须自己带上可用配置名。
         return Err(Error::Config(format!(
-            "selected_module.{layer} 未配置；请在配置中指定 {layer} 的 provider 配置名"
+            "selected_module.{layer} 未配置；{layer} 节可用配置名: {:?}",
+            table.names()
         )));
     }
     if table.select(selected).is_none() {
         return Err(Error::Config(format!(
-            "{layer} 配置名 '{selected}' 在 {layer} 节中不存在；请检查 selected_module.{layer} 与同名配置节"
+            "{layer} 配置名 '{selected}' 在 {layer} 节中不存在；可用配置名: {:?}；请检查 selected_module.{layer}",
+            table.names()
         )));
     }
     registry
@@ -187,6 +191,7 @@ TTS:
             .expect("必须报错")
             .to_string();
         assert!(err.contains("selected_module.ASR"), "{err}");
+        assert!(err.contains("FixtureASR"), "报错必须列出可用配置名: {err}");
     }
 
     #[test]
@@ -196,6 +201,9 @@ TTS:
             r#"
 VAD:
   FixtureVAD:
+    type: fixture
+ASR:
+  AvailableASR:
     type: fixture
 LLM:
   FixtureLLM:
@@ -211,5 +219,9 @@ TTS:
             .to_string();
         assert!(err.contains("MissingASR"), "{err}");
         assert!(err.contains("ASR"), "{err}");
+        assert!(
+            err.contains("AvailableASR"),
+            "报错必须列出可用配置名: {err}"
+        );
     }
 }
