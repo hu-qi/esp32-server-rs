@@ -9,6 +9,14 @@ repository.workspace = true
 name = "xiaozhi-rs"
 path = "src/main.rs"
 
+[features]
+default = ["tls-openssl"]
+# 可选的原生 TLS（WSS）监听。小鸿按 URL 判据分两条通路：命中判据走
+# TLS1.2 静态 RSA（rustls 不实现 `TLS_RSA_WITH_*`），未命中走 TLS1.3 +
+# CHACHA20，因此用 OpenSSL 同时覆盖两者。关闭该特性则保持纯明文监听，
+# 且不引入 OpenSSL 原生依赖（可用反向代理 nginx 终结 TLS）。
+tls-openssl = ["dep:openssl", "dep:tokio-openssl"]
+
 [dependencies]
 tokio.workspace = true
 async-trait.workspace = true
@@ -24,7 +32,14 @@ xz-protocol = { path = "../xz-protocol" }
 xz-provider = { path = "../xz-provider" }
 chrono = "0.4"
 serde_yaml = "0.9"
+openssl = { version = "0.10", optional = true }
+tokio-openssl = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# TLS 握手测试用自签名证书（运行时生成，仓库不含任何密钥材料）
+tempfile = "3"
+# e2e WS 回归（tests/e2e_ws.rs）客户端；只连明文 ws://，不引入 TLS 栈。
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+futures-util = "0.3"
 
