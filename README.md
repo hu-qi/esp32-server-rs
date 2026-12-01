@@ -72,7 +72,8 @@ tests/e2e/run.sh                # healthz + OTA GET/POST + WS 握手（对运行
 - ✅ Provider 体系（注册表 + `selected_module` 选择，首批 VAD silero / ASR sherpa-onnx / LLM openai+ollama / TTS edge），启动期强校验 fail-fast
 - ✅ 音频链路：VAD/ASR/LLM/TTS 会话状态机、listen stop 收尾窗口、abort 语义（`xz-server::session`）
 - ✅ 设备工具链：iot 能力 → ToolSpec → 下行 `commands`；设备 MCP `initialize/tools/list/tools/call`（id 1/2/≥3、30s 超时、工具白名单）；工具结果回填 OpenAI `tool_call_id/tool_calls`
-- ⏳ MQTT+UDP 网关、小鸿真机联调
+- ✅ MQTT 网关服务端协议侧：`?from=mqtt_gateway` 标记与 16B 网关头、OTA `mqtt` 凭据段（网关本体与 broker 不在本仓库范围）
+- ⏳ 小鸿真机联调
 
 ## 安全边界与部署前提
 

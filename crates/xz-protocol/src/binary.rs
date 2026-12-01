@@ -20,6 +20,67 @@ pub const TYPE_AUDIO: u16 = 0;
 pub const TYPE_JSON: u16 = 1;
 pub const TYPE_SPEEX: u16 = 2;
 
+/// MQTT 网关 16 字节音频头长度（知识文档 §5.4）。
+///
+/// 这是**独立于 v2** 的第三套 16B 布局：字节 0 是 `type=1` 而非 `u16 version=2`，
+/// 因此不得复用 [`AudioFrame::parse_v2`] / [`AudioFrame::encode_v2`]。
+pub const GATEWAY_HEADER_LEN: usize = 16;
+
+/// 网关下行的 `type` 固定值（上游 `sendAudioHandle.py:98` `header[0]=1`）。
+pub const GATEWAY_TYPE: u8 = 1;
+
+/// 解析后的网关音频帧（payload 借用切片，零拷贝）。
+#[derive(Debug, PartialEq, Eq)]
+pub struct GatewayFrame<'a> {
+    /// `[8:12]` 时间戳（大端）；裸 opus 回退时为 0。
+    pub timestamp_ms: u32,
+    /// 是否带 16B 网关头（`false` 表示 `len < 16` 的裸 opus 回退）。
+    pub framed: bool,
+    pub payload: &'a [u8],
+}
+
+/// 解析网关上行音频帧。
+///
+/// 逐条对齐上游 `core/connection.py:375-399`：`len >= 16` 时只读 `[8:12]`
+/// timestamp、音频取 `[16..]` **到结尾**（不读 `[0:8]`/`[12:16]`、不按长度截断）；
+/// `len < 16` 时回退裸 opus（timestamp=0，payload=整段）。
+pub fn parse_gateway(buf: &[u8]) -> GatewayFrame<'_> {
+    if buf.len() < GATEWAY_HEADER_LEN {
+        return GatewayFrame {
+            timestamp_ms: 0,
+            framed: false,
+            payload: buf,
+        };
+    }
+    let timestamp_ms = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    GatewayFrame {
+        timestamp_ms,
+        framed: true,
+        payload: &buf[GATEWAY_HEADER_LEN..],
+    }
+}
+
+/// 构造网关下行音频帧（仅网关连接使用）。
+///
+/// 布局（知识文档 §5.4，上游 `sendAudioHandle.py:82-114`）：
+/// `[0]=1`、`[1]=0`、`[2:4]` payload 长度、`[4:8]` sequence、`[8:12]` timestamp、
+/// `[12:16]` opus 长度（与 `[2:4]` 同值）、`[16..]` opus 负载；全部大端。
+pub fn encode_gateway(sequence: u32, timestamp_ms: u32, payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() <= u16::MAX as usize,
+        "网关帧 payload 超过 u16 上限"
+    );
+    let mut out = Vec::with_capacity(GATEWAY_HEADER_LEN + payload.len());
+    out.push(GATEWAY_TYPE);
+    out.push(0);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&timestamp_ms.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolVersion {
     V1,
@@ -277,6 +338,52 @@ mod tests {
             AudioFrame::parse_v3(&[0; 3]).unwrap_err(),
             FrameError::TooShort { len: 3, needed: 4 }
         );
+    }
+
+    /// 契约 I4（协议层）：网关下行 16B 头逐字段落位——`type=1`、保留恒 0、
+    /// `[2:4]` 与 `[12:16]` 同为 opus 长度、`[4:8]` sequence、`[8:12]` timestamp（大端）。
+    #[test]
+    fn gateway_downlink_header_is_16_bytes_with_shared_length_fields() {
+        let payload = b"\x01\x02\x03\x04";
+        let frame = encode_gateway(0x0102_0304, 0x0A0B_0C0D, payload);
+        assert_eq!(frame.len(), GATEWAY_HEADER_LEN + payload.len());
+        assert_eq!(frame[0], GATEWAY_TYPE, "字节 0 必须是 type=1");
+        assert_eq!(frame[1], 0, "字节 1 保留恒 0");
+        assert_eq!(&frame[2..4], &(payload.len() as u16).to_be_bytes());
+        assert_eq!(&frame[4..8], &0x0102_0304u32.to_be_bytes());
+        assert_eq!(&frame[8..12], &0x0A0B_0C0Du32.to_be_bytes());
+        assert_eq!(
+            &frame[12..16],
+            &(payload.len() as u32).to_be_bytes(),
+            "[12:16] 与 [2:4] 同为 opus 长度"
+        );
+        assert_eq!(&frame[GATEWAY_HEADER_LEN..], payload);
+    }
+
+    /// 契约 I5（协议层）：上行 16B 帧只读 `[8:12]` timestamp，payload 取 `[16..]` 到结尾。
+    #[test]
+    fn gateway_uplink_reads_timestamp_and_payload_to_end() {
+        let payload = b"opus-data";
+        let frame = encode_gateway(7, 0x0102_0304, payload);
+        let parsed = parse_gateway(&frame);
+        assert!(parsed.framed);
+        assert_eq!(parsed.timestamp_ms, 0x0102_0304);
+        assert_eq!(parsed.payload, payload);
+
+        // 上行不按 [12:16] 长度截断：即使把长度字段改小，payload 仍到结尾。
+        let mut tampered = frame.clone();
+        tampered[12..16].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(parse_gateway(&tampered).payload, payload);
+    }
+
+    /// 契约 I6（协议层）：`len < 16` 回退裸 opus（timestamp=0，payload=整段）。
+    #[test]
+    fn gateway_uplink_short_frame_falls_back_to_bare_opus() {
+        let opus = b"\xFC\xFF\xFE";
+        let parsed = parse_gateway(opus);
+        assert!(!parsed.framed);
+        assert_eq!(parsed.timestamp_ms, 0);
+        assert_eq!(parsed.payload, opus);
     }
 
     #[test]

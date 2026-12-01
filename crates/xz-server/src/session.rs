@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use xz_core::audio::AudioParams;
 use xz_core::{Error, Result};
-use xz_protocol::binary::{AudioFrame, ProtocolVersion, TYPE_AUDIO};
+use xz_protocol::binary::{encode_gateway, parse_gateway, AudioFrame, ProtocolVersion, TYPE_AUDIO};
 use xz_protocol::json::{ServerMessage, TextPayload, Tts, TtsState};
 use xz_provider::{LlmChunk, Message, ProviderBundle, Role};
 
@@ -25,6 +25,20 @@ use crate::text;
 pub const STOP_UPLINK_WINDOW: Duration = Duration::from_millis(200);
 
 const SYSTEM_PROMPT: &str = "你是一个简洁、友好的语音助手，回答尽量口语化且短。";
+
+/// 连接级音频帧模式。
+///
+/// **模式只由 WS 查询参数 `from=mqtt_gateway` 决定，禁止按报文首字节嗅探**
+/// （契约 I2；网关 16B 头与 v2 头字节 0 语义不同）。非网关连接沿用
+/// [`ProtocolVersion`] 的 v1/v2/v3 行为，网关连接走网关 16B 布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameMode {
+    /// 普通 WS 直连：按 OTA 协商的 v1/v2/v3 收发。
+    #[default]
+    Negotiated,
+    /// MQTT 网关连接：上下行均使用 16B 网关头（知识文档 §5.4）。
+    MqttGateway,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -117,6 +131,8 @@ pub struct VoiceSession {
     pub state: SessionState,
     audio_params: AudioParams,
     version: ProtocolVersion,
+    frame_mode: FrameMode,
+    gateway_sequence: u32,
     session_id: String,
     decoder: Box<dyn xz_provider::codec::AudioCodec>,
     vad: Box<dyn xz_provider::Vad>,
@@ -137,11 +153,14 @@ impl VoiceSession {
         version: ProtocolVersion,
         session_id: String,
         stop_window: Duration,
+        frame_mode: FrameMode,
     ) -> Self {
         Self {
             state: SessionState::Idle,
             audio_params,
             version,
+            frame_mode,
+            gateway_sequence: 0,
             session_id,
             decoder: providers.codec,
             vad: providers.vad,
@@ -238,13 +257,23 @@ impl VoiceSession {
             );
             return Ok(());
         }
-        let frame =
-            AudioFrame::parse(self.version, buf).map_err(|e| Error::Protocol(e.to_string()))?;
-        if frame.kind != TYPE_AUDIO {
-            debug!(kind = frame.kind, "非音频类型的二进制帧，忽略");
-            return Ok(());
-        }
-        let pcm = self.decoder.decode(frame.payload)?;
+        let payload = match self.frame_mode {
+            FrameMode::MqttGateway => {
+                // 契约 I5/I6：只读 [8:12] timestamp，音频取 [16..] 到结尾；
+                // len < 16 回退裸 opus（不校验首字节，网关帧没有可嗅探的版本）。
+                parse_gateway(buf).payload
+            }
+            FrameMode::Negotiated => {
+                let frame = AudioFrame::parse(self.version, buf)
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                if frame.kind != TYPE_AUDIO {
+                    debug!(kind = frame.kind, "非音频类型的二进制帧，忽略");
+                    return Ok(());
+                }
+                frame.payload
+            }
+        };
+        let pcm = self.decoder.decode(payload)?;
         let (_speech, segment_end) = self.vad.push(&pcm)?;
         let _ = self.asr.feed(&pcm).await?;
         // 收尾窗口内只接纳在途帧，不再发起新的一轮对话。
@@ -352,12 +381,9 @@ impl VoiceSession {
                         if token.is_aborted(generation) {
                             return Ok(());
                         }
-                        self.emit(
-                            sink,
-                            generation,
-                            OutputPayload::Audio(self.encode_audio(&frame)),
-                        )
-                        .await?;
+                        let encoded = self.encode_audio(&frame);
+                        self.emit(sink, generation, OutputPayload::Audio(encoded))
+                            .await?;
                         self.timestamp_ms = self
                             .timestamp_ms
                             .wrapping_add(self.audio_params.frame_duration);
@@ -392,11 +418,24 @@ impl VoiceSession {
         Ok(())
     }
 
-    fn encode_audio(&self, payload: &[u8]) -> Vec<u8> {
-        match self.version {
-            ProtocolVersion::V1 => payload.to_vec(),
-            ProtocolVersion::V2 => AudioFrame::encode_v2(TYPE_AUDIO, self.timestamp_ms, payload),
-            ProtocolVersion::V3 => AudioFrame::encode_v3(TYPE_AUDIO, payload),
+    fn encode_audio(&mut self, payload: &[u8]) -> Vec<u8> {
+        match self.frame_mode {
+            FrameMode::MqttGateway => {
+                // 契约 I4：timestamp = 系统毫秒 % 2^32（上游 `int(time.time()*1000) % 2**32`），
+                // sequence 每包 +1。不复用 v2 的帧时长累加值。
+                let timestamp_ms =
+                    (chrono::Utc::now().timestamp_millis() as u64 % (1 << 32)) as u32;
+                let sequence = self.gateway_sequence;
+                self.gateway_sequence = self.gateway_sequence.wrapping_add(1);
+                encode_gateway(sequence, timestamp_ms, payload)
+            }
+            FrameMode::Negotiated => match self.version {
+                ProtocolVersion::V1 => payload.to_vec(),
+                ProtocolVersion::V2 => {
+                    AudioFrame::encode_v2(TYPE_AUDIO, self.timestamp_ms, payload)
+                }
+                ProtocolVersion::V3 => AudioFrame::encode_v3(TYPE_AUDIO, payload),
+            },
         }
     }
 
@@ -428,14 +467,21 @@ pub fn spawn_session(
     version: ProtocolVersion,
     session_id: String,
     stop_window: Duration,
+    frame_mode: FrameMode,
     token: AbortToken,
 ) -> (mpsc::Sender<SessionCommand>, mpsc::Receiver<SessionOutput>) {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(64);
     let (out_tx, out_rx) = mpsc::channel::<SessionOutput>(128);
 
     tokio::spawn(async move {
-        let mut session =
-            VoiceSession::new(providers, audio_params, version, session_id, stop_window);
+        let mut session = VoiceSession::new(
+            providers,
+            audio_params,
+            version,
+            session_id,
+            stop_window,
+            frame_mode,
+        );
         let mut sink = ChannelSink { tx: out_tx };
         loop {
             let deadline = session
@@ -530,7 +576,14 @@ mod tests {
         version: ProtocolVersion,
         stop_window: Duration,
     ) -> VoiceSession {
-        VoiceSession::new(bundle(), params, version, "sess-1".into(), stop_window)
+        VoiceSession::new(
+            bundle(),
+            params,
+            version,
+            "sess-1".into(),
+            stop_window,
+            FrameMode::Negotiated,
+        )
     }
 
     #[derive(Default)]
@@ -912,6 +965,7 @@ mod tests {
             ProtocolVersion::V2,
             "sess-1".into(),
             Duration::ZERO,
+            FrameMode::Negotiated,
         )
     }
 
@@ -1063,6 +1117,7 @@ mod tests {
             ProtocolVersion::V2,
             "sess-1".into(),
             Duration::from_millis(200),
+            FrameMode::Negotiated,
         );
         let token = AbortToken::new();
         session.on_listen_start(token.generation());
@@ -1129,13 +1184,100 @@ mod tests {
         assert!(!token.is_aborted(out.generation), "收尾帧必须使用当前代次");
     }
 
+    /// 契约 I4（会话层）：网关模式下行帧必须是 16B 网关头，sequence 每帧 +1。
+    #[tokio::test]
+    async fn gateway_downlink_frames_use_16b_header_and_increment_sequence() {
+        let mut session = VoiceSession::new(
+            bundle(),
+            params(),
+            ProtocolVersion::V1,
+            "sess-1".into(),
+            Duration::ZERO,
+            FrameMode::MqttGateway,
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+        session
+            .run_turn("你好。".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let audio: Vec<&Vec<u8>> = sink
+            .outputs
+            .iter()
+            .filter_map(|o| match &o.payload {
+                OutputPayload::Audio(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert!(!audio.is_empty(), "必须下发音频帧");
+        for (i, frame) in audio.iter().enumerate() {
+            assert_eq!(frame[0], xz_protocol::binary::GATEWAY_TYPE, "byte0=type=1");
+            assert_eq!(frame[1], 0, "byte1 保留恒 0");
+            let opus_len = frame.len() - xz_protocol::binary::GATEWAY_HEADER_LEN;
+            assert_eq!(&frame[2..4], &(opus_len as u16).to_be_bytes());
+            assert_eq!(&frame[12..16], &(opus_len as u32).to_be_bytes());
+            // 毫秒时间戳应落在当前年代（> 2020 年的时间戳模 2^32 仍很大）。
+            let ts = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
+            assert_ne!(ts, 0, "timestamp 必须是当前毫秒");
+            if i > 0 {
+                let prev = u32::from_be_bytes([
+                    audio[i - 1][4],
+                    audio[i - 1][5],
+                    audio[i - 1][6],
+                    audio[i - 1][7],
+                ]);
+                let seq = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+                assert_eq!(seq, prev + 1, "sequence 每包 +1");
+            }
+        }
+    }
+
+    /// 契约 I5/I6（会话层）：网关上行 16B 帧可取出 payload 喂给 ASR，`len<16` 回退裸 opus。
+    #[tokio::test]
+    async fn gateway_uplink_frame_payload_reaches_asr_and_short_frame_falls_back() {
+        let samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut session = VoiceSession::new(
+            counting_bundle(samples.clone()),
+            params(),
+            ProtocolVersion::V1,
+            "sess-1".into(),
+            Duration::ZERO,
+            FrameMode::MqttGateway,
+        );
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+        let mut sink = CollectSink::default();
+
+        let pcm_bytes = params().samples_per_frame() * 2;
+        let payload: Vec<u8> = (0..pcm_bytes).map(|i| i as u8).collect();
+        let frame = encode_gateway(0, 1234, &payload);
+        session.push_frame(&frame, &token, &mut sink).await.unwrap();
+        assert_eq!(
+            samples.load(std::sync::atomic::Ordering::SeqCst),
+            params().samples_per_frame(),
+            "网关帧 [16..] 必须作为 payload 进入 ASR"
+        );
+
+        // len < 16：回退裸 opus（整段即 payload，测 8 字节 = 4 个采样）
+        let before = samples.load(std::sync::atomic::Ordering::SeqCst);
+        let bare: Vec<u8> = (0..8).map(|i| i as u8).collect();
+        session.push_frame(&bare, &token, &mut sink).await.unwrap();
+        assert_eq!(
+            samples.load(std::sync::atomic::Ordering::SeqCst) - before,
+            4,
+            "短帧必须回退裸 opus 并进入 ASR"
+        );
+    }
+
     /// 下行二进制帧必须按协商版本编码：v1 裸载荷 / v3 4 字节头。
     #[test]
     fn downlink_encodes_negotiated_version() {
         let payload = vec![0xFCu8, 1, 2, 3];
-        let v1 = session_with(params(), ProtocolVersion::V1, Duration::ZERO);
+        let mut v1 = session_with(params(), ProtocolVersion::V1, Duration::ZERO);
         assert_eq!(v1.encode_audio(&payload), payload, "v1 必须是裸载荷");
-        let v3 = session_with(params(), ProtocolVersion::V3, Duration::ZERO);
+        let mut v3 = session_with(params(), ProtocolVersion::V3, Duration::ZERO);
         let encoded = v3.encode_audio(&payload);
         let parsed = AudioFrame::parse_v3(&encoded).expect("v3 帧必须合法");
         assert_eq!(parsed.kind, TYPE_AUDIO);
