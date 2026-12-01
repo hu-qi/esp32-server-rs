@@ -429,11 +429,18 @@ impl VoiceSession {
 
             // assistant 轮次必须携带 tool_calls，否则紧随其后的 `role=tool` 消息没有
             // 可对应的 id，OpenAI 兼容接口会 400（契约 H8、上游 message 组装语义）。
+            // 记录 push 前的长度，供 abort 时整体回滚。
+            let history_len = self.history.len();
             self.history
                 .push(Message::assistant_tool_calls(assistant_text, calls.clone()));
             for call in calls {
                 let Some(result) = self.execute_call(&call, token, sink).await? else {
-                    // abort：本轮作废，历史里保留已执行的工具结果，停止后续生成。
+                    // abort 打断工具等待：同一 `assistant(tool_calls)` 里可能有多个 call，
+                    // 尚未回填的 id 会让历史出现「assistant(tool_calls) 无对应 tool 结果」，
+                    // OpenAI 兼容端点会在该连接下一轮请求按 tools 协议 400（契约 H8）。
+                    // 本轮整体作废，回滚到 push assistant 之前，避免遗留残缺序列；
+                    // 不伪造 `success:false` 的伪回填（契约 H7）。
+                    self.history.truncate(history_len);
                     return Ok(());
                 };
                 self.history
@@ -1791,6 +1798,110 @@ mod tests {
         assert!(
             session.history().iter().all(|m| m.role != Role::Tool),
             "abort 期间拿不到结果，不得伪造 tool 回填"
+        );
+        // 契约 H8：abort 后历史不得残留无人回填的 assistant(tool_calls)，否则该连接
+        // 下一轮 LLM 请求会被 OpenAI 兼容端点按 tools 协议 400。回滚后以用户语句结尾。
+        let history = session.history();
+        assert!(
+            history.iter().all(|m| m.tool_calls.is_empty()),
+            "abort 后历史不得遗留 assistant(tool_calls): {history:#?}"
+        );
+        assert_eq!(
+            history.last().map(|m| m.role),
+            Some(Role::User),
+            "abort 回滚后历史应回到本轮用户语句: {history:#?}"
+        );
+    }
+
+    /// 契约 H8：一轮内有多个 call，首个已回填、第二个被 abort 打断时，也不得遗留
+    /// 未回填的 tool_call id——整轮回滚到 push assistant 之前。
+    #[tokio::test]
+    async fn abort_mid_multi_tool_round_leaves_no_dangling_tool_calls() {
+        let tools = empty_tools();
+        register_speaker(&tools).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let llm = ScriptedLlm {
+            requests: requests.clone(),
+            script: vec![vec![
+                LlmChunk::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "speaker_set_volume".into(),
+                    arguments: serde_json::json!({"volume": 60}),
+                }),
+                LlmChunk::ToolCall(ToolCall {
+                    id: "call_2".into(),
+                    name: "speaker_set_volume".into(),
+                    arguments: serde_json::json!({"volume": 30}),
+                }),
+            ]],
+        };
+        let mut session = VoiceSession::new(
+            bundle_with_llm(llm),
+            params(),
+            ProtocolVersion::V2,
+            "sess-1".into(),
+            tools.clone(),
+            Duration::ZERO,
+        )
+        .with_tool_timeout(Duration::from_secs(30));
+        let token = AbortToken::new();
+        session.on_listen_start(token.generation());
+
+        /// 首个 iot 帧回执（让 call_1 完成），第二个 iot 帧上 abort（打断 call_2 等待）。
+        struct ReplyThenAbortOnSecondSink {
+            tools: SharedToolTable,
+            token: AbortToken,
+            iot_frames: usize,
+        }
+        #[async_trait]
+        impl SessionSink for ReplyThenAbortOnSecondSink {
+            async fn publish(&mut self, out: SessionOutput) -> Result<()> {
+                if let OutputPayload::Text(ServerMessage::Iot(downlink)) = &out.payload {
+                    self.iot_frames += 1;
+                    if self.iot_frames >= 2 {
+                        self.token.abort();
+                        return Ok(());
+                    }
+                    for cmd in &downlink.commands {
+                        let mut state = serde_json::Map::new();
+                        if let Some(Value::Object(params)) = &cmd.parameters {
+                            state.extend(params.clone());
+                        }
+                        let uplink: xz_protocol::iot::IotUplink =
+                            serde_json::from_value(serde_json::json!({
+                                "states": [{"name": cmd.name, "state": state}]
+                            }))
+                            .expect("states 上行帧必须可解析");
+                        self.tools.handle_iot_uplink(&uplink).await;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut sink = ReplyThenAbortOnSecondSink {
+            tools: tools.clone(),
+            token: token.clone(),
+            iot_frames: 0,
+        };
+        session
+            .run_turn("把音量调到60".into(), &token, &mut sink)
+            .await
+            .unwrap();
+
+        let history = session.history();
+        assert!(
+            history.iter().all(|m| m.tool_calls.is_empty()),
+            "abort 后不得遗留未回填的 assistant(tool_calls): {history:#?}"
+        );
+        assert!(
+            history.iter().all(|m| m.role != Role::Tool),
+            "整轮回滚后不应留下孤立 tool 消息: {history:#?}"
+        );
+        assert_eq!(
+            history.last().map(|m| m.role),
+            Some(Role::User),
+            "回滚后历史应回到本轮用户语句: {history:#?}"
         );
     }
 }
