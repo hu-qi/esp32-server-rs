@@ -265,7 +265,7 @@ echo
 echo "== OTA 用例 =="
 XIAOHONG_UUID="0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
 # EXPECT_VERSION 已在上方由配置派生；仅 --negative 进程会替换成错误值 WRONG_VERSION。
-echo "期望 websocket.version = $EXPECT_VERSION（模式: $MODE）"
+echo "期望 websocket.version = ${EXPECT_VERSION}（模式: ${MODE}）"
 
 curl -sS -m 5 -o /tmp/e2e-ota-full.json -w '%{http_code}' \
   -H "Device-Id: F0:1A:2B:3C:4D:5E" \
@@ -339,7 +339,7 @@ for t in T4 T5 T6 T7 T8 T9 T10; do
   if grep -q "E2E ${t} PASS" "$WS_LOG"; then
     ok "${t}（见 $(basename "$WS_LOG")）"
   else
-    fail "${t} 未通过（详见 $WS_LOG）"
+    fail "${t} 未通过（详见 ${WS_LOG}）"
   fi
 done
 [ "$WS_RC" -ne 0 ] && echo "WARN  cargo test 退出码 ${WS_RC}" >&2

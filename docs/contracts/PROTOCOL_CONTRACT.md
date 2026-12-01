@@ -149,7 +149,7 @@ cargo fmt --all -- --check
 | T5 | C1、C2、C4 | 小鸿 hello → server hello / 回显 / UUIDv4 |
 | T6 | C2 | ESP32 24k/60 回显 |
 | T7 | C3 | 缺省回落配置 |
-| T8 | D2、D3 | `listen/start`、`abort` 无下行且连接保持 |
+| T8 | D2、G2 | `listen/start` 无下行；`abort` 清队列后只补发一条 `tts stop`，连接保持 |
 | T9 | 记录型 | 未注册随机 `device-id` 实测握手 |
 | T10 | 空闲超时 | `close_connection_no_voice_time=2` 下收到 `Close` |
 

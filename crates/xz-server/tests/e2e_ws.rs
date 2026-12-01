@@ -10,7 +10,7 @@
 //! - T5 → C1/C2/C4（小鸿 hello → server hello、回显、UUIDv4 session_id）
 //! - T6 → C2（ESP32 24k/60 echo，不得回落服务端默认 16000/40）
 //! - T7 → C3（未上报 audio_params 时才回落配置）
-//! - T8 → D2/D3（listen/start、abort 无下行且连接保持）
+//! - T8 → D2/G2（listen/start 静默；abort 只补发一条 `tts stop`，连接保持）
 //! - T9 记录型：未注册随机 device-id 在 auth.enabled=false 下的实测握手
 //! - T10 空闲超时路径（临时配置 close_connection_no_voice_time=2）
 
@@ -215,9 +215,9 @@ async fn t7_hello_without_audio_params_falls_back_to_config() {
     println!("E2E T7 PASS: 缺省 audio_params 回落配置 (C3)");
 }
 
-/// T8（D2/D3）：listen/start 与 abort 不产生任何下行文本，且连接保持（1.5s < 空闲 2s）。
+/// T8（D2/G2）：`listen/start` 不产生下行；`abort` 清队列后补发一条 `tts stop`，且连接保持（1.5s < 空闲 2s）。
 #[tokio::test]
-async fn t8_listen_and_abort_are_silent_and_keep_connection() {
+async fn t8_listen_start_silent_and_abort_replies_single_tts_stop() {
     if !enabled() {
         eprintln!("SKIP T8: E2E_WS_URL 未设置");
         return;
@@ -236,16 +236,26 @@ async fn t8_listen_and_abort_are_silent_and_keep_connection() {
     .await
     .expect("发送 abort 失败");
 
+    // G2（docs/knowledge/02 §9.8；上游 abortHandle.py:12-17）：abort 先清队列，
+    // 再用新代次补发一条 `tts stop`，设备靠它离开 SPEAKING。listen/start 本身静默。
+    let raw = text_of(recv(&mut ws, 2).await);
+    let v: Value = serde_json::from_str(&raw).expect("abort 应答必须是合法 JSON");
+    assert_eq!(v["type"], "tts", "abort 后首帧必须是 tts，收到 {raw}");
+    assert_eq!(
+        v["state"], "stop",
+        "abort 后首帧必须是 tts/stop，收到 {raw}"
+    );
+
     match timeout(Duration::from_millis(1500), ws.next()).await {
         Err(_) => {}
         Ok(Some(Ok(Message::Close(f)))) => {
             panic!("1.5s 静默窗口内连接被关闭（空闲配置应大于 2s）: {f:?}")
         }
-        Ok(Some(Ok(other))) => panic!("listen/abort 不应有下行帧，收到 {other:?}"),
+        Ok(Some(Ok(other))) => panic!("abort 只应回一条 tts stop，不得再有下行: {other:?}"),
         Ok(Some(Err(e))) => panic!("读取失败: {e}"),
-        Ok(None) => panic!("listen/abort 后连接被服务端断开"),
+        Ok(None) => panic!("abort 后连接被服务端断开"),
     }
-    println!("E2E T8 PASS: listen/start 与 abort 无下行且连接保持 (D2/D3)");
+    println!("E2E T8 PASS: listen/start 静默；abort 只回一条 tts/stop 且连接保持 (D2/G2)");
 }
 
 /// T9（记录型）：auth.enabled=false 下，未注册的随机 device-id 也能握手成功并拿到 hello。
