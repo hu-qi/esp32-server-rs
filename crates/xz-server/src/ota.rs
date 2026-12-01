@@ -3,7 +3,9 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
-use xz_protocol::ota::{OtaRequestHeaders, OtaResponse, ServerTime, Websocket};
+use tracing::warn;
+use xz_core::config::FirmwareConfig;
+use xz_protocol::ota::{Firmware, OtaRequestHeaders, OtaResponse, ServerTime, Websocket};
 
 use crate::AppState;
 
@@ -51,13 +53,42 @@ pub fn timezone_offset_minutes(raw: &str) -> i32 {
     (hours * 60.0).round() as i32
 }
 
+/// 把配置里的固件条目转成 OTA 响应里的 `firmware` 段，**过校验闸**。
+///
+/// 设备的 `ota_parse_check_response` 遇到非法 `size`/`sha256` 会整包解析失败
+/// （小鸿 `ota.c:568-602`）——连 `websocket` 都拿不到，设备就永久连不上语音通道。
+/// 因此宁可不下发固件（返回 `None` 并告警），也不能把非法固件发出去。
+pub fn firmware_section(cfg: Option<&FirmwareConfig>) -> Option<Firmware> {
+    let cfg = cfg?;
+    let fw = Firmware {
+        version: cfg.version.clone(),
+        url: cfg.url.clone(),
+        size: cfg.size,
+        sha256: cfg.sha256.clone(),
+    };
+    match fw.validate() {
+        Ok(()) => Some(fw),
+        Err(e) => {
+            warn!(
+                version = %fw.version,
+                url = %fw.url,
+                reason = %e,
+                "server.firmware 配置非法，已省略 firmware 段（设备会整包解析失败）"
+            );
+            None
+        }
+    }
+}
+
 pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Json<OtaResponse> {
     let _req = request_headers(&headers);
     let cfg = &state.config;
-    let resp = OtaResponse {
+    let mut resp = OtaResponse {
         server_time: Some(ServerTime {
             // 上游 `int(round(time.time() * 1000))`：毫秒级 Unix 时间戳
             timestamp: chrono::Utc::now().timestamp_millis(),
+            // 契约 A5：`timezone_offset` 为**分钟**，东八区 = 480。
+            // 小时/分钟口径由 #11 统一，本 Issue 不改语义。
             timezone_offset: timezone_offset_minutes(&cfg.server.timezone_offset),
         }),
         websocket: Some(Websocket {
@@ -65,8 +96,16 @@ pub async fn handle_ota(State(state): State<AppState>, headers: HeaderMap) -> Js
             version: Some(cfg.xiaozhi.websocket_protocol_version),
             ..Default::default()
         }),
+        firmware: firmware_section(cfg.server.firmware.as_ref()),
         ..Default::default()
     };
+    // 防御性收口：无论上游怎么拼装，非法 firmware 都不得离开进程。
+    if let Some(bad) = resp.take_invalid_firmware() {
+        warn!(
+            version = %bad.version,
+            "OTA 响应含非法 firmware，已摘除"
+        );
+    }
     Json(resp)
 }
 
@@ -232,5 +271,118 @@ xiaozhi:
             v["websocket"]["version"], 1,
             "缺省配置必须是 v1 裸 opus: {v}"
         );
+    }
+
+    const SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn cfg_with_firmware(fw: FirmwareConfig) -> AppState {
+        let config: xz_core::config::Config = serde_yaml::from_str(
+            r#"
+server:
+  ip: 127.0.0.1
+  port: 8000
+  http_port: 8003
+  websocket: wss://api.example.com/xiaozhi/v1/
+xiaozhi:
+  type: hello
+  version: 1
+  transport: websocket
+"#,
+        )
+        .unwrap();
+        let mut config = config;
+        config.server.firmware = Some(fw);
+        AppState::new(config)
+    }
+
+    fn valid_fw_cfg() -> FirmwareConfig {
+        FirmwareConfig {
+            version: "3.0.2".into(),
+            url: "https://api.example.com/firmware/3.0.2_ota.bin".into(),
+            size: Some(2_097_152),
+            sha256: Some(SHA.into()),
+        }
+    }
+
+    /// 契约 A9（handler 层）：配置了合法固件时，OTA 响应必须逐字段下发
+    /// `version/url/size/sha256`，供设备做长度与摘要校验。
+    #[tokio::test]
+    async fn handle_ota_emits_valid_firmware_section() {
+        let v = serde_json::to_value(
+            &handle_ota(
+                State(cfg_with_firmware(valid_fw_cfg())),
+                hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+            )
+            .await
+            .0,
+        )
+        .unwrap();
+        assert_eq!(v["firmware"]["version"], "3.0.2");
+        assert_eq!(
+            v["firmware"]["url"],
+            "https://api.example.com/firmware/3.0.2_ota.bin"
+        );
+        assert_eq!(v["firmware"]["size"], 2_097_152u64);
+        assert_eq!(v["firmware"]["sha256"], SHA);
+        // 合法固件不得影响其它段
+        assert_eq!(v["websocket"]["version"], 1);
+        assert!(v.get("mqtt").is_none());
+    }
+
+    /// 契约 A9（handler 层）：非法固件（size=0 / sha256 长度不足 / 缺失）
+    /// **必须整段省略**，不得让设备拿到会导致整包解析失败的 JSON。
+    #[tokio::test]
+    async fn handle_ota_omits_invalid_firmware_section() {
+        let mut zero_size = valid_fw_cfg();
+        zero_size.size = Some(0);
+        let mut short_sha = valid_fw_cfg();
+        short_sha.sha256 = Some(SHA[..40].to_string());
+        let mut no_sha = valid_fw_cfg();
+        no_sha.sha256 = None;
+        let mut no_size = valid_fw_cfg();
+        no_size.size = None;
+        let mut empty_url = valid_fw_cfg();
+        empty_url.url = String::new();
+
+        for (label, fw) in [
+            ("size=0", zero_size),
+            ("sha256 长度不足", short_sha),
+            ("缺 sha256", no_sha),
+            ("缺 size", no_size),
+            ("url 为空", empty_url),
+        ] {
+            let v = serde_json::to_value(
+                &handle_ota(
+                    State(cfg_with_firmware(fw)),
+                    hm(&[("device-id", "aa:bb:cc:dd:ee:ff")]),
+                )
+                .await
+                .0,
+            )
+            .unwrap();
+            assert!(
+                v.get("firmware").is_none(),
+                "{label}: 非法固件不得出现在 OTA 响应里: {v}"
+            );
+            // 其它段必须照常下发，设备仍能连上语音通道
+            assert!(v.get("websocket").is_some(), "{label}: 不得丢 websocket 段");
+            assert!(
+                v.get("server_time").is_some(),
+                "{label}: 不得丢 server_time"
+            );
+        }
+    }
+
+    /// 契约 A9：未配置 `server.firmware` 时不输出 `firmware` 键（与模型层一致）。
+    #[test]
+    fn firmware_section_is_none_without_config() {
+        assert!(firmware_section(None).is_none());
+        let mut fw = valid_fw_cfg();
+        fw.size = Some(0);
+        assert!(
+            firmware_section(Some(&fw)).is_none(),
+            "非法配置必须被过滤为 None"
+        );
+        assert!(firmware_section(Some(&valid_fw_cfg())).is_some());
     }
 }

@@ -15,6 +15,10 @@
 - **文本消息类型**：`hello|abort|listen|iot|mcp|server|ping`；`listen.state ∈ start|stop|detect`，`mode ∈ auto|manual|realtime`（缺省 auto）。
 - **下行文本消息**：`stt`（含 text）、`tts`（state ∈ start|sentence_start|sentence_end|stop；**服务端只下发 start/sentence_start/stop，不下发 sentence_end**，见 `docs/knowledge/02` §9.10）、`llm`（body.text 为 emoji）。
 - **二进制音频帧**：版本由 OTA 响应的 `websocket.version` 下发（1=裸 opus 无头；2=16B 头，`u16 version|u16 type|u32 reserved|u32 timestamp|u32 payload_size`；3=4B 头，`u8 type|u8 reserved|u16 payload_size`），设备按该值收发。**不得**按数据包首字节猜版本——v1 无头，猜不出。详见 `xz-protocol/src/binary.rs` 与设备端 `protocols/protocol.h`。
+- **OTA `firmware` 强校验**：下发 `firmware` 时 `size` 必须为正整数、`sha256` 必须恰 64 位十六进制，否则设备**整包解析失败**（连 `websocket` 都拿不到）；非法时整段省略，绝不下发。
+- **WS 消息尺寸上限（按设备能力分层）**：入站文本（分片聚合后）未声明 `mcp` 的设备（含小鸿）≤2048B，声明 `mcp` 的 ESP32 ≤8192B（覆盖固件 `tools/list` 的 8000B 上限）；入站二进制单帧 ≤4096B、出站 ≤8192B；超限回**带原因的 Close(1009)**并记 `kind/len/limit` 日志，不得静默断连、不得下发超限 payload。
+- **能力只看设备 `features`**：设备未声明 `mcp`/`aec` 就不得下发对应能力（小鸿只声明 `text_delta`/`text_sentence`）。
+- **`listen/stop` 后保留 ≥200ms 尾窗**：设备 VAD 排空后才发 stop，末帧可能迟到；不得收到 stop 就立即结束音频通道。
 
 改任何一个字段前，先确认 `docs/knowledge/02-xiaozhi-protocol-spec.md` 的依据；无法确认时提 Issue，不要猜。
 
@@ -48,6 +52,7 @@
   - 命中判据 → mbedTLS **TLS1.2 + 纯 RSA**（该 mbedtls 无 ECDHE-RSA）。第一代判据 `tenclass`/`atomvoice`/`/xiaozhi/`（`xiaohong/src/ota/ota.c:95-98`）；SE 仅 `atomvoice`（`xiaohong-se/.../ota.c:52-56`）。
   - **未命中 → mongoose 内建 TLS1.3**（ClientHello 只发 `0x0304` + `TLS_CHACHA20_POLY1305_SHA256`）。自建域名（如 `/xiaohong/ota/`）走这条。
   - 因此部署 WSS 要**同时**满足：允许 TLS1.3 且不裁掉 CHACHA20；若要覆盖命中判据的 URL，还要能协商静态 RSA 套件。详见 `docs/knowledge/03-...` §5.1。
+  - 部署与验证方法见 [`docs/deploy/xiaohong-tls.md`](docs/deploy/xiaohong-tls.md)。
 - 小鸿音频：**16000Hz / 单声道 / 40ms / opus**，服务端 ASR 入口按设备 hello 上报值初始化，不要假定 24k。
 - 小鸿 `Client-Id` 要求 **UUID 形式**，由 OTA 派生；服务端校验时不要拒绝非 MAC 形式的 client-id。
 - 小鸿 OTA 请求头：`Device-Id` / `Client-Id` / `Activation-Version` / `User-Agent: xiaohong-ota/1.0` / 可选 `Serial-Number`、`X-Tenant-Id`。

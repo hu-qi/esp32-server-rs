@@ -35,14 +35,57 @@ pub struct Hello {
     pub features: Features,
 }
 
+/// 设备 hello 上报的能力集。
+///
+/// **只按设备声明的字段判定能力**，不得按设备型号推断：
+/// 小鸿（WS63/CI1302）只声明 `text_delta`/`text_sentence`
+/// （`mongoose_protocol.c:221-238`、`ws_tls_protocol.c:107-124`），**不声明 `mcp`、不声明 `aec`**；
+/// 服务端若假设 `mcp` 能力就会给设备下发它不处理的工具列表（`protocol.c:154-162` 无调用点）。
+/// ESP32 小智设备则常声明 `mcp:true`/`aec:true`。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Features {
+    /// 服务端逐句下发 `stt`/`tts` 增量文本。小鸿固定声明 true。
+    #[serde(default)]
+    pub text_delta: bool,
+    /// 服务端按句切分 TTS（`tts/sentence_start|sentence_end`）。小鸿固定声明 true。
+    #[serde(default)]
+    pub text_sentence: bool,
     #[serde(default)]
     pub mcp: bool,
     #[serde(default)]
     pub aec: bool,
     #[serde(default, flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Features {
+    /// 设备是否声明 `stt`/`tts` 增量文本能力（`text_delta`）。
+    pub fn supports_text_delta(&self) -> bool {
+        self.text_delta
+    }
+
+    /// 设备是否声明按句切分的 TTS 能力（`text_sentence`）。
+    pub fn supports_text_sentence(&self) -> bool {
+        self.text_sentence
+    }
+
+    /// 设备是否声明 MCP 工具调用能力。**未声明时不得下发 `mcp` 消息**。
+    pub fn supports_mcp(&self) -> bool {
+        self.mcp
+    }
+
+    /// 设备是否声明服务端 AEC 能力。
+    pub fn supports_aec(&self) -> bool {
+        self.aec
+    }
+
+    /// 是否是「仅文本增量 + 按句 TTS」的最小能力画像（小鸿的实施形状）。
+    ///
+    /// 用于日志与断言：设备只声明 `text_delta`/`text_sentence` 且未声明 `mcp`/`aec`。
+    /// 这只是**观察结果**，不能反过来当作能力来源——能力永远只看对应字段本身。
+    pub fn is_text_only_profile(&self) -> bool {
+        self.text_delta && self.text_sentence && !self.mcp && !self.aec
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -164,24 +207,72 @@ pub struct Llm {
 mod tests {
     use super::*;
 
+    /// 契约 C1：小鸿 hello 的真实线上形状（知识文档 §3.2，逐字节取自
+    /// `mongoose_protocol.c:221-238` / `ws_tls_protocol.c:107-124` 两版完全一致的报文）。
+    ///
+    /// 关键事实：`features` **只有** `text_delta`/`text_sentence`，不含 `mcp`、不含 `aec`；
+    /// `audio_params` 固定 16000Hz/1ch/opus/40ms。
     #[test]
     fn parses_device_hello_as_sent_by_xiaohong() {
-        // 取自小鸿 mongoose_protocol.c mg_build_hello 的真实报文形状
-        let raw = r#"{"type":"hello","version":1,"features":{"mcp":true,"aec":false},
-                      "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":40}}"#;
-        let msg: ClientMessage = serde_json::from_str(raw).unwrap();
+        const XIAOHONG_HELLO: &str = r#"{"type":"hello","version":1,"features":{"text_delta":true,"text_sentence":true},"transport":"websocket","audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":40}}"#;
+        let msg: ClientMessage = serde_json::from_str(XIAOHONG_HELLO).unwrap();
         match msg {
             ClientMessage::Hello(h) => {
                 assert_eq!(h.version, 1);
-                assert!(h.features.mcp);
+                assert_eq!(h.transport, "websocket");
+                // 能力判定只看设备声明，不得假设 mcp/aec
+                assert!(h.features.supports_text_delta(), "小鸿声明 text_delta");
+                assert!(
+                    h.features.supports_text_sentence(),
+                    "小鸿声明 text_sentence"
+                );
+                assert!(!h.features.supports_mcp(), "小鸿不声明 mcp，服务端不得假设");
+                assert!(!h.features.supports_aec(), "小鸿不声明 aec，服务端不得假设");
+                assert!(
+                    h.features.is_text_only_profile(),
+                    "小鸿的能力画像就是仅文本增量"
+                );
                 let p = h.audio_params.unwrap();
                 assert_eq!(
                     (p.sample_rate, p.channels, p.frame_duration),
                     (16000, 1, 40)
                 );
+                assert_eq!(p.format, "opus");
             }
             other => panic!("应为 Hello: {other:?}"),
         }
+    }
+
+    /// 契约 C1 补：ESP32 设备会声明 `mcp`/`aec`，此时能力判定必须为真——
+    /// 证明判定依据是字段本身，而不是「所有设备都是小鸿」的硬编码。
+    #[test]
+    fn esp32_hello_declaring_mcp_and_aec_is_recognised() {
+        let raw = r#"{"type":"hello","version":1,"features":{"text_delta":true,"text_sentence":true,"mcp":true,"aec":true},
+                      "transport":"websocket",
+                      "audio_params":{"format":"opus","sample_rate":24000,"channels":1,"frame_duration":60}}"#;
+        let ClientMessage::Hello(h) = serde_json::from_str(raw).unwrap() else {
+            panic!("应为 Hello");
+        };
+        assert!(h.features.supports_mcp());
+        assert!(h.features.supports_aec());
+        assert!(!h.features.is_text_only_profile());
+        assert_eq!(h.audio_params.unwrap().frame_duration, 60);
+    }
+
+    /// 缺 `features` 的设备（老固件）解析为「全部不支持」，不得 panic 也不得默认放开能力。
+    #[test]
+    fn hello_without_features_grants_no_capability() {
+        let ClientMessage::Hello(h) = serde_json::from_str::<ClientMessage>(
+            r#"{"type":"hello","version":1,"transport":"websocket"}"#,
+        )
+        .unwrap() else {
+            panic!("应为 Hello");
+        };
+        assert_eq!(h.features, Features::default());
+        assert!(!h.features.supports_mcp());
+        assert!(!h.features.supports_aec());
+        assert!(!h.features.supports_text_delta());
+        assert!(!h.features.supports_text_sentence());
     }
 
     #[test]
