@@ -18,6 +18,7 @@ use tower_http::trace::TraceLayer;
 pub mod health;
 pub mod ota;
 pub mod session;
+pub mod text;
 pub mod ws;
 
 /// 可选的原生 TLS（WSS）监听。只有编译 `tls-openssl` 特性时才存在。
