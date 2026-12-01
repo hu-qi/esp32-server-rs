@@ -268,12 +268,10 @@ fn uuid_like() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn cfg() -> Arc<xz_core::config::Config> {
-        std::sync::Arc::new(
-            serde_yaml::from_str::<xz_core::config::Config>(
-                r#"
+    fn cfg() -> xz_core::config::Config {
+        serde_yaml::from_str::<xz_core::config::Config>(
+            r#"
 server:
   ip: 127.0.0.1
   port: 8000
@@ -289,14 +287,13 @@ xiaozhi:
     frame_duration: 40
 close_connection_no_voice_time: 120
 "#,
-            )
-            .unwrap(),
         )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn hello_echoes_device_audio_params() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -324,7 +321,7 @@ close_connection_no_voice_time: 120
     /// 契约 C2：设备上报与服务端默认不同的参数时必须回显设备值（24k/60ms ESP32 用例）。
     #[tokio::test]
     async fn hello_echoes_esp32_24k_params_not_server_default() {
-        let state = AppState { config: cfg() }; // 服务端配置是 16000/40
+        let state = AppState::new(cfg()); // 服务端配置是 16000/40
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -349,7 +346,7 @@ close_connection_no_voice_time: 120
 
     #[tokio::test]
     async fn listen_start_is_silent() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let msg = ClientMessage::Listen(Listen {
             state: xz_protocol::json::ListenState::Start,
             mode: Default::default(),
@@ -406,7 +403,7 @@ close_connection_no_voice_time: 120
     /// 契约 C5：server hello 必须带非空 session_id、transport=websocket，且 type=hello。
     #[tokio::test]
     async fn server_hello_contains_session_id_and_transport() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),
@@ -443,7 +440,7 @@ close_connection_no_voice_time: 120
     /// 契约 C6：设备未上报 audio_params 时才回落到服务端配置（上报了就必须回显）。
     #[tokio::test]
     async fn hello_without_audio_params_falls_back_to_config() {
-        let state = AppState { config: cfg() };
+        let state = AppState::new(cfg());
         let hello = ClientMessage::Hello(xz_protocol::json::Hello {
             version: 1,
             transport: "websocket".into(),

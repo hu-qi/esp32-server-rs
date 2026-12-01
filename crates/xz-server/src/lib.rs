@@ -3,16 +3,19 @@
 //! 路由与上游对齐：
 //! - `GET|POST /xiaozhi/ota/`        OTA 接口（`core/api/ota_handler.py`）
 //! - `GET /xiaozhi/v1/`             WebSocket 对话通道（`core/websocket_server.py`）
+//! - `GET /healthz`                 部署探活（运维端点，非设备协议）
 //! - `POST /mcp/vision/explain`     视觉解释（后续实现）
 //!
 //! 路由常量与构建函数在此集中定义，`main.rs` 只做监听与组合，测试可直接复用同一套路由。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::routing::{any, get};
 use axum::Router;
 use tower_http::trace::TraceLayer;
 
+pub mod health;
 pub mod ota;
 pub mod session;
 pub mod ws;
@@ -22,16 +25,29 @@ pub const OTA_PATH: &str = "/xiaozhi/ota/";
 /// WebSocket 接入路径。
 pub const WS_PATH: &str = "/xiaozhi/v1/";
 
-/// 共享状态：目前只有配置，后续加入 provider 实例与连接注册表。
+/// 共享状态：目前只有配置与启动时刻，后续加入 provider 实例与连接注册表。
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<xz_core::config::Config>,
+    /// 进程启动时刻，供 `/healthz` 计算 `uptime_secs`。`Instant` 单调，不受系统时间调整影响。
+    pub started_at: Instant,
 }
 
-/// OTA 路由（HTTP 端口）。
+impl AppState {
+    /// 以"此刻"为启动时刻构造状态。`main.rs` 与单测都用它，避免各构造点漏填字段。
+    pub fn new(config: xz_core::config::Config) -> Self {
+        Self {
+            config: Arc::new(config),
+            started_at: Instant::now(),
+        }
+    }
+}
+
+/// OTA/HTTP 路由（`server.http_port`，默认 8003）。`/healthz` 与 OTA 同端口。
 pub fn http_app(state: AppState) -> Router {
     Router::new()
         .route(OTA_PATH, get(ota::handle_ota).post(ota::handle_ota))
+        .route(health::HEALTHZ_PATH, get(health::handle_healthz))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -67,9 +83,7 @@ xiaozhi:
 "#,
         )
         .unwrap();
-        AppState {
-            config: Arc::new(config),
-        }
+        AppState::new(config)
     }
 
     /// 契约 A1：路径 /xiaozhi/ota/ 必须同时接受 GET 与 POST，且未配置 MQTT 时响应无 mqtt 键。
@@ -108,5 +122,45 @@ xiaozhi:
             .unwrap();
         assert_ne!(res.status(), StatusCode::NOT_FOUND, "WS 路径必须已注册");
         assert_ne!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// SRE：`GET /healthz` 必须挂在 8003 的既有 router 上，返回 200 与
+    /// `{status, version, uptime_secs}`，且不影响 OTA 路由（同一 router 上仍可访问）。
+    #[tokio::test]
+    async fn healthz_serves_status_version_and_uptime_on_http_router() {
+        assert_eq!(health::HEALTHZ_PATH, "/healthz");
+        let app = http_app(state());
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(health::HEALTHZ_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["status"], "ok", "healthz 响应: {v}");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert!(v["uptime_secs"].is_u64(), "uptime_secs 必须存在: {v}");
+
+        // 同一 router 上 OTA 仍然工作（新增路由不得破坏既有路由）。
+        let ota = app
+            .oneshot(
+                Request::builder()
+                    .uri(OTA_PATH)
+                    .header("device-id", "aa:bb:cc:dd:ee:ff")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ota.status(), StatusCode::OK);
     }
 }
