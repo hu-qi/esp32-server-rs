@@ -18,9 +18,9 @@ pub mod ws;
 
 /// 可选的原生 TLS（WSS）监听。只有编译 `tls-openssl` 特性时才存在。
 ///
-/// 小鸿只支持 TLS1.2 + 纯 RSA（静态 RSA 套件），rustls 不实现这类套件，
-/// 所以 TLS 终结必须走 OpenSSL；未编译该特性而启用 TLS 会明确报错，
-/// 不会静默降级成明文。
+/// 小鸿按 URL 判据分流：命中判据走 TLS1.2 静态 RSA（rustls 不实现静态 RSA 套件），
+/// 未命中走 TLS1.3 + CHACHA20。TLS 终结因此走 OpenSSL 以同时覆盖两条通路；
+/// 未编译该特性而启用 TLS 会明确报错，不会静默降级成明文。
 #[cfg(feature = "tls-openssl")]
 pub mod tls;
 

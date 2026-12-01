@@ -1,12 +1,15 @@
 //! 可选的原生 TLS（WSS）监听。
 //!
-//! # 为什么必须是「TLS1.2 + 纯 RSA」
+//! # 为什么同时需要 TLS1.2 静态 RSA 与 TLS1.3
 //!
-//! 小鸿（WS63 / CI1302）链接的是 SDK 自建 mbedtls 3.1.0，其 ECDHE-RSA 套件被
-//! `#undef` 掉（`BUILD.gn:229-231`、`tls_mbed.h:24-60`），对小智系后台只接受
-//! **纯 RSA（静态 RSA 密钥交换，`TLS_RSA_WITH_*`）** 且只支持 **TLS 1.2**；
-//! 而 mongoose 内建 TLS 只实现 TLS1.3（`ota.c:75-99`）。依据见
-//! `docs/knowledge/03-xiaohong-device-integration.md` §5 与 §8.1 第 2 条。
+//! 小鸿两代固件按 **URL 是否命中判据子串**选择 TLS 后端（`docs/knowledge/03` §5.1）：
+//! - 命中判据（第一代 `tenclass`/`atomvoice`/`/xiaozhi/`；SE 仅 `atomvoice`）→
+//!   SDK 自建 mbedtls 3.1.0。其 ECDHE-RSA 套件被 `#undef` 掉
+//!   （`BUILD.gn:229-231`、`tls_mbed.h:24-60`），只剩 **静态 RSA**（`TLS_RSA_WITH_*`）
+//!   且只支持 **TLS1.2**；
+//! - 未命中（自有域名、`/xiaohong/...`）→ mongoose 内建 TLS，只实现 **TLS1.3**，
+//!   ClientHello 仅发 `TLS_CHACHA20_POLY1305_SHA256`（`ota.c:75-99`）。
+//! 依据见 `docs/knowledge/03-xiaohong-device-integration.md` §5、§5.1 与 §8.1。
 //!
 //! `rustls` 不实现静态 RSA 套件，因此 TLS 终结只能用 OpenSSL；这也是本仓库
 //! 直接依赖 `openssl` / `tokio-openssl` 而不是 rustls 的唯一原因。
@@ -85,8 +88,8 @@ pub fn build_acceptor(cfg: &TlsConfig) -> Result<SslAcceptor, TlsBuildError> {
     builder.set_cipher_list(cfg.cipher_list.as_deref().unwrap_or(DEFAULT_CIPHER_LIST))?;
     if cfg.min_version == "1.3" {
         warn!(
-            "server.tls.min_version=1.3：只支持 TLS1.2 的小鸿设备将无法握手；\
-             需要兼容小鸿时请改为 \"1.2\""
+            "server.tls.min_version=1.3：命中判据子串的小鸿（第一代 /xiaozhi/ 等、\
+             SE atomvoice）走 mbedTLS TLS1.2，将被拒绝；需要兼容这些 URL 时请改为 \"1.2\""
         );
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     }

@@ -1,7 +1,8 @@
 //! 服务入口。与上游 app.py 对齐：先加载配置、再起 HTTP(OTA) 与 WS 两类监听。
 //!
 //! WS 端口是否走 TLS（WSS）由 `server.tls.enabled` 决定，缺省关闭。
-//! 小鸿设备只支持 TLS1.2 + 纯 RSA，因此 TLS 用 OpenSSL 终结（见 `xz_server::tls`）；
+//! 小鸿按 URL 判据分流：命中判据走 TLS1.2 静态 RSA、未命中走 TLS1.3+CHACHA20，
+//! 原生 WSS 用 OpenSSL 同时覆盖两条通路（见 `xz_server::tls`）；
 //! 不启用时监听行为与改动前完全一致。
 
 use std::net::SocketAddr;
@@ -36,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if tls_cfg.enabled {
         info!(
             min_version = %tls_cfg.min_version,
-            "WS 端口启用 WSS；小鸿只支持 TLS1.2 + 纯 RSA，切勿只开 TLS1.3"
+            "WS 端口启用 WSS；小鸿两条 TLS 通路（TLS1.2 静态 RSA / TLS1.3 CHACHA20）都要覆盖，切勿只开 TLS1.3"
         );
     } else {
         warn!("WS 端口未启用 TLS（明文）；小鸿 ws_tls 通路拒绝明文，生产环境需启用或走反向代理");

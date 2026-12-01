@@ -5,8 +5,15 @@
 
 ## 1. 一句话结论
 
-**必须提供 TLS 1.2 + 纯 RSA（静态 RSA，`TLS_RSA_WITH_*`）的 WSS 端点。**
-只开 TLS 1.3、或只留 ECDHE-RSA 套件，小鸿都连不上。
+小鸿两代固件按 **URL 是否命中判据子串**分流到两条 TLS 通路，服务端要**同时**满足：
+
+- **命中判据**（第一代 `tenclass`/`atomvoice`/`/xiaozhi/`；SE 仅 `atomvoice`）→
+  mbedTLS **TLS1.2 + 静态 RSA**（`TLS_RSA_WITH_*`）；
+- **未命中**（自有域名、`/xiaohong/...`）→ mongoose 内建 **TLS1.3**，且 ClientHello
+  **只发 `TLS_CHACHA20_POLY1305_SHA256`**。
+
+因此：同时启用 TLS1.2/1.3；TLS1.3 不得裁掉 CHACHA20；TLS1.2 侧要保留静态 RSA 套件。
+只开其一，都会有设备代际连不上。
 
 ## 2. 为什么必须是这个组合
 
@@ -16,14 +23,14 @@
 | 通路 | 库 | 协议/套件 | 触发条件 |
 |---|---|---|---|
 | 小智系后台（语音 WSS、OTA） | SDK 自建 mbedtls 3.1.0 | **TLS 1.2 + 纯 RSA** | URL 含 `tenclass`/`atomvoice`/`/xiaozhi/` |
-| xh-ota 类后台 | mongoose 内建 TLS | TLS 1.3 + ECDHE-RSA | URL 不含上述子串 |
+| 自建域名 / xh-ota 类后台 | mongoose 内建 TLS | TLS 1.3，仅 `TLS_CHACHA20_POLY1305_SHA256` | URL 不含上述子串 |
 
 原因是硬性的：
 
 - mongoose 内建 TLS **只实现 TLS 1.3**（`BUILD.gn:193-201`），小智系后台只支持 TLS 1.2 ⇒ 直连收 `alert 70`；
 - 但 ELF 实际链接的 mbedtls 把 **ECDHE-RSA 套件 `#undef` 掉了**（`BUILD.gn:229-231`、`tls_mbed.h:24-60`），恰好保留了**纯 RSA** 套件。
 
-所以：**服务端若是 `/xiaozhi/` 路径（本仓库的默认部署形态），就必须给 TLS 1.2 + 静态 RSA。**
+所以：**本仓库默认 WS 路径 `/xiaozhi/v1/` 对第一代固件命中判据（TLS1.2 静态 RSA），对 SE 不命中（TLS1.3）；两种代际都要能连，就必须两条通路同时提供。**
 
 ### 为什么不用 rustls
 

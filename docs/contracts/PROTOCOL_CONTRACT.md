@@ -117,7 +117,7 @@
 |---|---|---|---|
 | F1 | **`config.yaml` 兼容上游结构** | `server.{ip,port,http_port,websocket,timezone_offset}`、`xiaozhi.{type,version,transport,audio_params,websocket_protocol_version}`、`selected_module` + 同名 provider 节按名寻址。`websocket_protocol_version` 为小鸿兼容增项，缺省 1。仓库自带的 `config/config.yaml` 必须能被模型解析（防示例与模型漂移） | `xz_core::config::tests::parses_upstream_like_config`、`xz_core::config::tests::repository_sample_config_parses` |
 | F2 | **`server.firmware` 为可选固件配置** | `{version,url,size,sha256}`，缺省 `null`（不下发固件）。字段合法性由 A9 的 `Firmware::validate()` 把关，配置层不重复实现协议规则 | `xz_core::config::tests::firmware_config_is_optional_and_parsed_when_present` |
-| F3 | **`server.tls` 可选 WSS 监听，缺省关闭；只支持 TLS1.2 + 纯 RSA** | `{enabled,cert,key,min_version,cipher_list}`；缺省 `enabled=false` 保持明文监听。启用时 `cert`/`key` 必填、`min_version ∈ {1.2,1.3}`（缺省 1.2）。TLS 用 OpenSSL 终结（rustls 不实现静态 RSA 套件），内置 cipher list 同时含静态 RSA 与 ECDHE；未编译 `tls-openssl` 特性时启用 TLS 返回**明确错误**而非静默降级。部署说明见 `docs/deploy/xiaohong-tls.md` | `xz_core::config::tests::tls_is_disabled_by_default`、`xz_core::config::tests::tls_enabled_requires_cert_and_key`、`xz_server::tls::tests::default_cipher_list_covers_static_rsa_and_ecdhe`、`xz_server::tls::tests::build_acceptor_fails_loudly_on_missing_files`、`xz_server::tls::tests::acceptor_negotiates_tls12_with_static_rsa_only_client`、`xz_server::tls::tests::tls13_only_acceptor_rejects_tls12_client` |
+| F3 | **`server.tls` 可选 WSS 监听，缺省关闭；按设备 URL 判据覆盖 TLS1.2 静态 RSA 与 TLS1.3(CHACHA20) 两条通路** | `{enabled,cert,key,min_version,cipher_list}`；缺省 `enabled=false` 保持明文监听。启用时 `cert`/`key` 必填、`min_version ∈ {1.2,1.3}`（缺省 1.2）。TLS 用 OpenSSL 终结（rustls 不实现静态 RSA 套件），内置 cipher list 同时含静态 RSA 与 ECDHE；未编译 `tls-openssl` 特性时启用 TLS 返回**明确错误**而非静默降级。部署说明见 `docs/deploy/xiaohong-tls.md` | `xz_core::config::tests::tls_is_disabled_by_default`、`xz_core::config::tests::tls_enabled_requires_cert_and_key`、`xz_server::tls::tests::default_cipher_list_covers_static_rsa_and_ecdhe`、`xz_server::tls::tests::build_acceptor_fails_loudly_on_missing_files`、`xz_server::tls::tests::acceptor_negotiates_tls12_with_static_rsa_only_client`、`xz_server::tls::tests::tls13_only_acceptor_rejects_tls12_client` |
 
 ---
 
@@ -140,7 +140,7 @@ cargo fmt --all -- --check
 | `xz-core` | 6 | 音频换算、配置解析（含固件与 TLS 配置模型） |
 | `xz-protocol` | 32 | OTA 响应模型与固件校验、文本帧枚举与能力判定、二进制帧头 |
 | `xz-provider` | 2 | provider 注册表（与协议契约无关，保留） |
-| `xz-server` | 33 | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、TLS1.2 纯 RSA 握手 |
+| `xz-server` | 33 | 路由、OTA 请求头/响应/固件闸、WS 握手/hello/尺寸上限/尾窗、device-id 行为、TLS1.2 静态 RSA / TLS1.3 CHACHA20 握手 |
 
 维护者改动任一契约条目时的步骤：
 

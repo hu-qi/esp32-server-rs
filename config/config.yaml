@@ -16,7 +16,8 @@ server:
   # size 为正整数、sha256 恰 64 位十六进制，否则整段省略
   # （小鸿遇到非法 firmware 字段会整包解析失败，连 websocket 都拿不到）。
   firmware: null
-  # 可选的原生 TLS（WSS）监听。小鸿只支持 TLS1.2 + 纯 RSA（静态 RSA 套件），
+  # 可选的原生 TLS（WSS）监听。小鸿按 URL 判据分流：命中判据走 TLS1.2 静态 RSA，
+  # 未命中走 TLS1.3 + CHACHA20；内置 cipher list 同时覆盖两条通路。
   # 详见 docs/deploy/xiaohong-tls.md；缺省关闭，保持既有明文监听。
   tls:
     enabled: false

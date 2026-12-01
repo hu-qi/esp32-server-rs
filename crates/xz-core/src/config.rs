@@ -87,9 +87,12 @@ pub struct FirmwareConfig {
 
 /// 原生 TLS（WSS）监听配置。
 ///
-/// 小鸿设备只支持 **TLS 1.2 + 纯 RSA（静态 RSA，无 ECDHE）**：
-/// 其链接的 SDK mbedtls 3.1.0 把 ECDHE-RSA 套件 `#undef` 掉了
-/// （`BUILD.gn:229-231`、`tls_mbed.h:24-60`），只剩 `TLS_RSA_WITH_*`。
+/// 小鸿按 URL 判据走两条通路（`docs/knowledge/03` §5.1）：
+/// - 命中判据（第一代 `/xiaozhi/` 等、SE `atomvoice`）→ **TLS 1.2 + 纯 RSA**：
+///   其链接的 SDK mbedtls 3.1.0 把 ECDHE-RSA 套件 `#undef` 掉了
+///   （`BUILD.gn:229-231`、`tls_mbed.h:24-60`），只剩 `TLS_RSA_WITH_*`；
+/// - 未命中（自有域名等）→ **TLS 1.3**，仅 `TLS_CHACHA20_POLY1305_SHA256`。
+///
 /// rustls 不实现静态 RSA 套件，因此只能走 OpenSSL。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsConfig {
