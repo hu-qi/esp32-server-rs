@@ -58,6 +58,7 @@
 | C6 | **音频参数换算** | 每帧采样点数 = `sample_rate × frame_duration / 1000`（16k/40ms → 640，24k/60ms → 1440） | `xz_core::audio::tests::samples_per_frame_matches_frame_duration` |
 | C7 | **server hello 必须小于设备聚合上限** | server hello 序列化后必须 < 2048B，否则设备连握手报文都解析不了（尺寸上限见 B4） | `xz_server::ws::tests::server_hello_fits_device_aggregate_limit` |
 | C8 | **下行能力闸：设备未声明 `mcp` 时不得下发 `mcp` 消息** | 能力只看设备 `features` 对应字段（`Features::supports_mcp()/supports_aec()`），**不得按设备型号假设**。小鸿不声明 `mcp`（`protocol.c:154-162` 全工程无调用点），下发了只会白占 2048B 聚合缓冲 | `xz_server::ws::tests::mcp_downlink_is_gated_by_declared_capability`、`xz_protocol::json::tests::parses_device_hello_as_sent_by_xiaohong` |
+| C9 | **`type=server` 是显式建模的已知类型，不得归入 `Unknown`** | 上游 `serverMessageHandler.py:18-91`：`{"type":"server","action":"update_config"\|"restart","content":{"secret":…}}`，应答 `{"type":"server","status":"success"\|"error","message":…,"content":{"action":…}}`。它是**管理端**（manager-api → server）控制消息，设备 WS 上出现只记日志、不改会话状态；`Unknown` 仅保留给真正未知的前向兼容类型 | `xz_protocol::json::tests::server_control_type_is_modeled_explicitly`、`xz_protocol::json::tests::server_control_ack_round_trips`、`xz_protocol::json::tests::genuinely_unknown_type_still_parses_as_unknown` |
 
 > C5 的时序本身依赖设备端实现，无法在进程内单测中验证绝对 10s 边界；测试覆盖的是「应答生成路径无阻塞」。
 > 运行时证据来自握手日志 `hello_handshake_ms`（`ws.rs` 在收到 hello 时打印，超过 10s 另打一条 `warn`），
