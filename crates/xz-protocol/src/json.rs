@@ -22,6 +22,9 @@ pub enum ClientMessage {
     Iot(IotUplink),
     Mcp(Mcp),
     Ping(Ping),
+    /// `type=server`：管理端控制消息（见 [`ServerControl`]）。显式建模而非归入 `Unknown`，
+    /// 避免把「已知协议类型」和「未知前向兼容类型」混在一起（Issue #10 第 3 项）。
+    Server(ServerControl),
     #[serde(other)]
     Unknown,
 }
@@ -133,6 +136,46 @@ pub struct Mcp {
     pub payload: Option<serde_json::Value>,
 }
 
+/// 管理端控制消息（manager-api → server），`type=server`。
+///
+/// 上游 `core/handle/textHandler/serverMessageHandler.py:18-91`：
+/// 请求形如 `{"type":"server","action":"update_config"|"restart","content":{"secret":"..."}}`，
+/// 应答形如 `{"type":"server","status":"success"|"error","message":"...","content":{"action":"..."}}`。
+/// 注意：这是**管理端**消息，不是设备消息；设备侧不应发送，服务端收到也应只记日志。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ServerControl {
+    /// `update_config` / `restart`。
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<ServerControlContent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ServerControlContent {
+    /// 必须等于 `manager-api.secret`（上游 `serverMessageHandler.py:26-40`）。
+    #[serde(default)]
+    pub secret: String,
+}
+
+/// `type=server` 的应答体。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ServerControlAck {
+    /// `success` / `error`。
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<ServerControlAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ServerControlAction {
+    #[serde(default)]
+    pub action: String,
+}
+
 /// 下行消息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -143,6 +186,8 @@ pub enum ServerMessage {
     Llm(Llm),
     Iot(IotDownlink),
     Mcp(Mcp),
+    /// `type=server` 的应答（见 [`ServerControlAck`]）；同样显式建模。
+    Server(ServerControlAck),
     #[serde(other)]
     Unknown,
 }
@@ -402,12 +447,62 @@ mod tests {
         );
     }
 
-    /// 契约 C4：未建模的 `server` 文本类型走 `Unknown` 分支（前向兼容，不 panic）。
+    /// Issue #10 第 3 项：`type=server` 是**已知**的管理端类型，必须显式建模而不是落进 `Unknown`。
     #[test]
-    fn unmodeled_server_type_parses_as_unknown() {
-        let m: ClientMessage = serde_json::from_str(r#"{"type":"server"}"#).unwrap();
+    fn server_control_type_is_modeled_explicitly() {
+        let m: ClientMessage = serde_json::from_str(
+            r#"{"type":"server","action":"update_config","content":{"secret":"s3cret"}}"#,
+        )
+        .unwrap();
+        match m {
+            ClientMessage::Server(control) => {
+                assert_eq!(control.action, "update_config");
+                assert_eq!(
+                    control
+                        .content
+                        .as_ref()
+                        .map(|content| content.secret.as_str()),
+                    Some("s3cret")
+                );
+            }
+            other => panic!("expected ClientMessage::Server, got {other:?}"),
+        }
+        // 只有缺省字段时也必须能解析（上游 restart 分支不带 content）
+        let m: ClientMessage =
+            serde_json::from_str(r#"{"type":"server","action":"restart"}"#).unwrap();
+        assert_eq!(
+            m,
+            ClientMessage::Server(ServerControl {
+                action: "restart".to_owned(),
+                content: None
+            })
+        );
+    }
+
+    /// 应答方向同样显式建模，并保证 type 只出现一次。
+    #[test]
+    fn server_control_ack_round_trips() {
+        let ack = ServerMessage::Server(ServerControlAck {
+            status: "success".to_owned(),
+            message: None,
+            content: Some(ServerControlAction {
+                action: "update_config".to_owned(),
+            }),
+        });
+        let text = serde_json::to_string(&ack).unwrap();
+        assert_eq!(
+            text,
+            r#"{"type":"server","status":"success","content":{"action":"update_config"}}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&text).unwrap(), ack);
+    }
+
+    /// 真正未知的类型仍走 `Unknown`（前向兼容，不 panic）。
+    #[test]
+    fn genuinely_unknown_type_still_parses_as_unknown() {
+        let m: ClientMessage = serde_json::from_str(r#"{"type":"brand_new_type"}"#).unwrap();
         assert_eq!(m, ClientMessage::Unknown);
-        let m: ServerMessage = serde_json::from_str(r#"{"type":"server"}"#).unwrap();
+        let m: ServerMessage = serde_json::from_str(r#"{"type":"brand_new_type"}"#).unwrap();
         assert_eq!(m, ServerMessage::Unknown);
     }
     #[test]

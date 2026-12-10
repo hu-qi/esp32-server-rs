@@ -710,7 +710,14 @@ async fn handle_client_message(msg: &ClientMessage, state: &AppState) -> Option<
         }
         ClientMessage::Abort(_) => None,
         ClientMessage::Ping(_) => None, // TODO: 上游非 websocket 层 pong，需按协议调查后实现
-        ClientMessage::Iot(_) | ClientMessage::Mcp(_) | ClientMessage::Unknown => None,
+        ClientMessage::Iot(_) | ClientMessage::Mcp(_) => None,
+        // `type=server` 是管理端控制消息（manager-api → server），设备 WS 上出现只说明对端
+        // 用错了通道；记日志但不改变会话状态（Issue #10 第 3 项：显式建模而非 Unknown）。
+        ClientMessage::Server(control) => {
+            debug!(action = %control.action, "忽略设备 WS 上的管理端 server 控制消息");
+            None
+        }
+        ClientMessage::Unknown => None,
     }
 }
 
